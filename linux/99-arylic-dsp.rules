@@ -1,0 +1,5 @@
+# Arylic Up2Stream / MVSilicon BP1048 HID access without root
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="8888", ATTRS{idProduct}=="1717", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="8888", ATTRS{idProduct}=="1719", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="8888", ATTRS{idProduct}=="171e", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="8888", ATTR{idProduct}=="1717", MODE="0666", TAG+="uaccess"

@@ -1,0 +1,42 @@
+# SoundID Reference + Custom Target (+2.2 dB bas <105Hz, -3.8 dB góra >11.5kHz, OFF <40Hz)
+# Dopasowanie: Lewy RMSE=0.32 dB (max 1.24 dB), Prawy RMSE=0.37 dB (max 1.11 dB)
+
+Channel: L R
+Preamp: -10.54 dB
+# --- Main EQ (wspólne dla L i R, 10 pasm) ---
+Filter 1: ON PK Fc 35 Hz Gain -5.16 dB Q 1.262
+Filter 2: ON PK Fc 42 Hz Gain +5.51 dB Q 2.346
+Filter 3: ON PK Fc 72 Hz Gain +16.49 dB Q 0.927
+Filter 4: ON PK Fc 122 Hz Gain -17.33 dB Q 1.225
+Filter 5: ON PK Fc 163 Hz Gain -4.67 dB Q 0.665
+Filter 6: ON PK Fc 623 Hz Gain +2.84 dB Q 3.509
+Filter 7: ON PK Fc 1205 Hz Gain +8.93 dB Q 1.837
+Filter 8: ON PK Fc 1357 Hz Gain -8.02 dB Q 1.591
+Filter 9: ON PK Fc 9870 Hz Gain +1.37 dB Q 1.542
+Filter 10: ON HS Fc 19500 Hz Gain -8.02 dB Q 0.532
+
+# --- Left Channel EQ (różnica dla kanału L, 10 pasm) ---
+Channel: L
+Filter 1: ON PK Fc 88 Hz Gain +4.11 dB Q 2.171
+Filter 2: ON PK Fc 124 Hz Gain -2.89 dB Q 3.813
+Filter 3: ON PK Fc 161 Hz Gain +3.63 dB Q 2.440
+Filter 4: ON PK Fc 275 Hz Gain -6.34 dB Q 4.197
+Filter 5: ON PK Fc 289 Hz Gain +5.25 dB Q 2.278
+Filter 6: ON PK Fc 678 Hz Gain -2.75 dB Q 6.100
+Filter 7: ON PK Fc 852 Hz Gain -2.02 dB Q 8.120
+Filter 8: ON PK Fc 1060 Hz Gain -1.48 dB Q 7.508
+Filter 9: ON HS Fc 9491 Hz Gain -0.39 dB Q 1.500
+Filter 10: ON PK Fc 16512 Hz Gain -1.03 dB Q 8.168
+
+# --- Right Channel EQ (różnica dla kanału R, 10 pasm) ---
+Channel: R
+Filter 1: ON PK Fc 89 Hz Gain -4.47 dB Q 1.636
+Filter 2: ON PK Fc 122 Hz Gain +2.60 dB Q 5.279
+Filter 3: ON PK Fc 159 Hz Gain -4.84 dB Q 3.942
+Filter 4: ON PK Fc 212 Hz Gain -3.24 dB Q 7.768
+Filter 5: ON PK Fc 371 Hz Gain -7.68 dB Q 1.047
+Filter 6: ON PK Fc 404 Hz Gain +6.52 dB Q 0.521
+Filter 7: ON PK Fc 566 Hz Gain -1.77 dB Q 10.634
+Filter 8: ON PK Fc 2551 Hz Gain -12.43 dB Q 1.509
+Filter 9: ON PK Fc 2621 Hz Gain +13.17 dB Q 1.988
+Filter 10: ON PK Fc 18102 Hz Gain +1.64 dB Q 3.108

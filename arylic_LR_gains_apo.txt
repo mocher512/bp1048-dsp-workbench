@@ -1,0 +1,52 @@
+# Arylic DSP Workbench — Pełny eksport Equalizer APO (L + R + Gainy)
+
+# === Gainy DSP ===
+# Pre Gain: ON, -11.20 dB
+# Post Gain: OFF, +10.00 dB
+# Source Pregain - Line In: OFF, +0.00 dB
+# Source Pregain - USB Play: OFF, +0.00 dB
+# Source Pregain - Bluetooth: OFF, +0.00 dB
+# Source Pregain - SPDIF: OFF, +0.00 dB
+# Source Pregain - I2S: OFF, +0.00 dB
+Channel: L R
+Preamp: -11.20 dB
+
+# Main EQ (oba kanały)
+Channel: L R
+Preamp: -3.00 dB
+Filter 1: ON LSC Fc 90 Hz Gain +3.50 dB Q 0.707
+Filter 2: ON PK Fc 450 Hz Gain -2.00 dB Q 1.100
+Filter 3: ON PK Fc 2500 Hz Gain +2.50 dB Q 1.200
+Filter 4: ON HSC Fc 8500 Hz Gain +3.50 dB Q 0.707
+Filter 5: OFF PK Fc 1000 Hz Gain +0.00 dB Q 0.707
+Filter 6: OFF PK Fc 1000 Hz Gain +0.00 dB Q 0.707
+Filter 7: OFF PK Fc 1000 Hz Gain +0.00 dB Q 0.707
+Filter 8: OFF PK Fc 1000 Hz Gain +0.00 dB Q 0.707
+Filter 9: OFF PK Fc 1000 Hz Gain +0.00 dB Q 0.707
+Filter 10: OFF PK Fc 1000 Hz Gain +0.00 dB Q 0.707
+
+# Left Channel EQ
+Channel: L
+Filter 1: ON PK Fc 43 Hz Gain +3.80 dB Q 2.490
+Filter 2: ON PK Fc 70 Hz Gain +10.50 dB Q 1.370
+Filter 3: ON PK Fc 82 Hz Gain +3.10 dB Q 2.510
+Filter 4: ON PK Fc 123 Hz Gain -16.00 dB Q 2.250
+Filter 5: ON PK Fc 262 Hz Gain -3.30 dB Q 2.019
+Filter 6: ON PK Fc 344 Hz Gain +2.60 dB Q 2.860
+Filter 7: ON PK Fc 576 Hz Gain +2.60 dB Q 3.380
+Filter 8: ON PK Fc 1116 Hz Gain +3.40 dB Q 3.330
+Filter 9: ON HSC Fc 5501 Hz Gain +4.00 dB Q 0.630
+Filter 10: ON PK Fc 2725 Hz Gain +1.90 dB Q 2.210
+
+# Right Channel EQ
+Channel: R
+Filter 1: ON PK Fc 38 Hz Gain +2.80 dB Q 1.350
+Filter 2: ON PK Fc 66 Hz Gain +9.90 dB Q 1.160
+Filter 3: ON PK Fc 106 Hz Gain -6.30 dB Q 2.110
+Filter 4: ON PK Fc 149 Hz Gain -13.10 dB Q 1.300
+Filter 5: ON PK Fc 446 Hz Gain -2.80 dB Q 1.540
+Filter 6: ON PK Fc 643 Hz Gain +7.40 dB Q 1.190
+Filter 7: ON PK Fc 1098 Hz Gain +3.70 dB Q 3.220
+Filter 8: ON PK Fc 1639 Hz Gain -1.30 dB Q 3.050
+Filter 9: ON PK Fc 2770 Hz Gain +3.00 dB Q 3.940
+Filter 10: ON HSC Fc 6625 Hz Gain +6.10 dB Q 0.590
