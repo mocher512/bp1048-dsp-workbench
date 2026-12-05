@@ -29,10 +29,10 @@ jobs:
           pip install "flet>=1.0.0" "flet-cli>=1.0.0"
 
       - name: Build Android APK
-        env:
-          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
         run: |
-          flet build apk --verbose
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          flet build apk --yes --verbose
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
