@@ -233,6 +233,75 @@ def _biquad_mag_db(flt: dict[str, Any], f: float, fs: float = 48000.0) -> float:
     return 10.0 * math.log10(max(1e-12, mag2))
 
 
+class PlusMinusSpin(QWidget):
+    """Compact numeric control: [ + ] [ spinbox (scroll enabled) ] [ - ]."""
+
+    def __init__(
+        self,
+        *,
+        is_float: bool = True,
+        minimum: float = -30.0,
+        maximum: float = 12.0,
+        step: float = 0.1,
+        decimals: int = 1,
+        suffix: str = "",
+        spin_width: int = 72,
+        btn_size: int = 24,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(3)
+
+        self.spin: QDoubleSpinBox | QSpinBox
+        if is_float:
+            sp = QDoubleSpinBox()
+            sp.setDecimals(decimals)
+            sp.setRange(float(minimum), float(maximum))
+            sp.setSingleStep(float(step))
+            self.spin = sp
+        else:
+            sp_i = QSpinBox()
+            sp_i.setRange(int(minimum), int(maximum))
+            sp_i.setSingleStep(int(step))
+            self.spin = sp_i
+
+        self.spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if suffix:
+            self.spin.setSuffix(suffix)
+        self.spin.setFixedWidth(spin_width)
+
+        self.btn_plus = QPushButton("+")
+        self.btn_plus.setFixedSize(btn_size, btn_size)
+        self.btn_plus.setStyleSheet("padding: 0; font-size: 14px; font-weight: 700;")
+        self.btn_plus.clicked.connect(self.spin.stepUp)
+
+        self.btn_minus = QPushButton("-")
+        self.btn_minus.setFixedSize(btn_size, btn_size)
+        self.btn_minus.setStyleSheet("padding: 0; font-size: 15px; font-weight: 700;")
+        self.btn_minus.clicked.connect(self.spin.stepDown)
+
+        lay.addWidget(self.btn_plus)
+        lay.addWidget(self.spin)
+        lay.addWidget(self.btn_minus)
+
+        self.valueChanged = self.spin.valueChanged
+
+    def value(self) -> Any:
+        return self.spin.value()
+
+    def setValue(self, val: Any) -> None:
+        self.spin.setValue(val)
+
+    def setEnabled(self, enabled: bool) -> None:
+        super().setEnabled(enabled)
+        self.spin.setEnabled(enabled)
+        self.btn_plus.setEnabled(enabled)
+        self.btn_minus.setEnabled(enabled)
+
+
 class EqChartWidget(QWidget):
     """Native Qt frequency response chart (20 Hz - 20 kHz, -20 dB .. +20 dB)."""
 
@@ -841,10 +910,9 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.chk_eq_enabled)
 
         tb.addWidget(QLabel("PreGain (dB):"))
-        self.spin_pregain = QDoubleSpinBox()
-        self.spin_pregain.setRange(-24.0, 12.0)
-        self.spin_pregain.setSingleStep(0.1)
-        self.spin_pregain.setDecimals(2)
+        self.spin_pregain = PlusMinusSpin(
+            is_float=True, minimum=-24.0, maximum=12.0, step=0.1, decimals=2, suffix=" dB", spin_width=76, btn_size=26
+        )
         self.spin_pregain.valueChanged.connect(self._on_eq_header_changed)
         tb.addWidget(self.spin_pregain)
 
@@ -875,6 +943,7 @@ class MainWindow(QMainWindow):
         self.eq_table = QTableWidget(10, 6)
         self.eq_table.setHorizontalHeaderLabels(["Pasmo", "ON", "Typ filtra", "Częstotliwość (Hz)", "Q", "Gain (dB)"])
         self.eq_table.verticalHeader().setVisible(False)
+        self.eq_table.verticalHeader().setDefaultSectionSize(32)
         self.eq_table.setAlternatingRowColors(True)
         self.eq_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.eq_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -1135,26 +1204,23 @@ class MainWindow(QMainWindow):
             combo.currentIndexChanged.connect(lambda _i, r=row, cb=combo: self._on_filter_type_change(r, cb.currentData()))
             self.eq_table.setCellWidget(row, 2, combo)
 
-            spin_freq = QSpinBox()
-            spin_freq.setRange(10, 24000)
-            spin_freq.setSuffix(" Hz")
+            spin_freq = PlusMinusSpin(
+                is_float=False, minimum=10, maximum=24000, step=1, suffix=" Hz", spin_width=74, btn_size=22
+            )
             spin_freq.setValue(int(flt["freq_hz"]))
             spin_freq.valueChanged.connect(lambda val, r=row: self._on_filter_change(r, "freq_hz", val))
             self.eq_table.setCellWidget(row, 3, spin_freq)
 
-            spin_q = QDoubleSpinBox()
-            spin_q.setRange(0.05, 30.0)
-            spin_q.setSingleStep(0.05)
-            spin_q.setDecimals(3)
+            spin_q = PlusMinusSpin(
+                is_float=True, minimum=0.05, maximum=30.0, step=0.05, decimals=3, spin_width=68, btn_size=22
+            )
             spin_q.setValue(float(flt["q"]))
             spin_q.valueChanged.connect(lambda val, r=row: self._on_filter_change(r, "q", val))
             self.eq_table.setCellWidget(row, 4, spin_q)
 
-            spin_gain = QDoubleSpinBox()
-            spin_gain.setRange(-24.0, 24.0)
-            spin_gain.setSingleStep(0.1)
-            spin_gain.setDecimals(2)
-            spin_gain.setSuffix(" dB")
+            spin_gain = PlusMinusSpin(
+                is_float=True, minimum=-24.0, maximum=24.0, step=0.1, decimals=2, suffix=" dB", spin_width=74, btn_size=22
+            )
             spin_gain.setValue(float(flt["gain_db"]))
             no_gain = flt["type"] in ("LP", "HP", "BP", "NH")
             spin_gain.setEnabled(not no_gain)
@@ -1179,7 +1245,7 @@ class MainWindow(QMainWindow):
             return
         self.eq_draft["filters"][row]["type"] = ftype
         gain_widget = self.eq_table.cellWidget(row, 5)
-        if isinstance(gain_widget, QDoubleSpinBox):
+        if gain_widget is not None:
             gain_widget.setEnabled(ftype not in ("LP", "HP", "BP", "NH"))
         self._refresh_eq_chart_and_badge()
 
