@@ -38,10 +38,10 @@ def generate_log_sweep(
         sweep[:fade_n] *= win
         sweep[-fade_n:] *= win[::-1]
 
-    # Farina inverse filter: time-reversed sweep with -6 dB/octave amplitude weighting
-    decay = np.exp(-t / k)
-    inv_filter = sweep[::-1] * decay
-    return sweep.astype(np.float32), inv_filter.astype(np.float32)
+    # Farina inverse filter: reverse sweep and weight by +6 dB/octave (higher amplitude at high f)
+    # Since sweep[::-1] starts at f2 (high) and ends at f1 (low), multiply by exp(-t / k) * (f1/f2)...
+    # Even cleaner & exact: return sweep itself as reference for regularized Wiener deconvolution!
+    return sweep.astype(np.float32), sweep.astype(np.float32)
 
 
 def parse_mic_cal_text(text: str) -> tuple[np.ndarray, np.ndarray]:
@@ -96,15 +96,20 @@ def analyze_sweep_recording(
 ) -> np.ndarray:
     """Deconvolve recorded sweep to obtain smoothed room frequency response (dB, normalized around 1 kHz)."""
     rec = np.asarray(recorded, dtype=np.float64).ravel()
-    inv = np.asarray(inv_filter, dtype=np.float64).ravel()
-    n_fft = 1 << int(math.ceil(math.log2(len(rec) + len(inv))))
-    ir = np.fft.irfft(np.fft.rfft(rec, n_fft) * np.fft.rfft(inv, n_fft), n_fft)
+    ref = np.asarray(inv_filter, dtype=np.float64).ravel()
+    n_fft = 1 << int(math.ceil(math.log2(max(len(rec), len(ref)) * 2)))
+    R = np.fft.rfft(rec, n_fft)
+    S = np.fft.rfft(ref, n_fft)
+    # Regularized Wiener deconvolution: H = R * conj(S) / (|S|^2 + eps)
+    power = (S.real * S.real + S.imag * S.imag)
+    eps = 1e-6 * float(np.max(power))
+    H = R * np.conj(S) / (power + eps)
+    ir = np.fft.irfft(H, n_fft)
 
-    # Window around main impulse peak (-5 ms .. +250 ms) to reject late room noise
+    # Window around main impulse peak (-5 ms .. +250 ms) using circular roll
     peak_idx = int(np.argmax(np.abs(ir)))
-    start = max(0, peak_idx - int(0.005 * fs))
-    end = min(len(ir), peak_idx + int(0.250 * fs))
-    ir_win = ir[start:end]
+    ir_rolled = np.roll(ir, int(0.005 * fs) - peak_idx)
+    ir_win = ir_rolled[: int(0.255 * fs)]
 
     spec_n = 1 << max(13, int(math.ceil(math.log2(len(ir_win)))))
     spec = np.abs(np.fft.rfft(ir_win, spec_n))
