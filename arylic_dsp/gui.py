@@ -911,7 +911,7 @@ class MainWindow(QMainWindow):
 
         tb.addWidget(QLabel("PreGain (dB):"))
         self.spin_pregain = PlusMinusSpin(
-            is_float=True, minimum=-24.0, maximum=12.0, step=0.1, decimals=2, suffix=" dB", spin_width=76, btn_size=26
+            is_float=True, minimum=-24.0, maximum=12.0, step=0.01, decimals=2, suffix=" dB", spin_width=76, btn_size=26
         )
         self.spin_pregain.valueChanged.connect(self._on_eq_header_changed)
         tb.addWidget(self.spin_pregain)
@@ -1212,14 +1212,14 @@ class MainWindow(QMainWindow):
             self.eq_table.setCellWidget(row, 3, spin_freq)
 
             spin_q = PlusMinusSpin(
-                is_float=True, minimum=0.05, maximum=30.0, step=0.05, decimals=3, spin_width=68, btn_size=22
+                is_float=True, minimum=0.05, maximum=30.0, step=0.001, decimals=3, spin_width=68, btn_size=22
             )
             spin_q.setValue(float(flt["q"]))
             spin_q.valueChanged.connect(lambda val, r=row: self._on_filter_change(r, "q", val))
             self.eq_table.setCellWidget(row, 4, spin_q)
 
             spin_gain = PlusMinusSpin(
-                is_float=True, minimum=-24.0, maximum=24.0, step=0.1, decimals=2, suffix=" dB", spin_width=74, btn_size=22
+                is_float=True, minimum=-24.0, maximum=24.0, step=0.01, decimals=2, suffix=" dB", spin_width=74, btn_size=22
             )
             spin_gain.setValue(float(flt["gain_db"]))
             no_gain = flt["type"] in ("LP", "HP", "BP", "NH")
