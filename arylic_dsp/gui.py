@@ -681,7 +681,7 @@ class SmartSplitApoDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Arylic DSP Workbench (PySide6)")
+        self.setWindowTitle("BP1048 DSP Workbench (PySide6)")
         self.resize(1340, 820)
 
         self.device = ArylicDspDevice()
@@ -708,7 +708,7 @@ class MainWindow(QMainWindow):
 
         title_col = QVBoxLayout()
         title_col.setSpacing(1)
-        lbl_title = QLabel("Arylic DSP Workbench")
+        lbl_title = QLabel("BP1048 DSP Workbench")
         lbl_title.setStyleSheet("font-size: 16px; font-weight: 700;")
         self.lbl_device = QLabel("Łączenie z urządzeniem USB HID...")
         self.lbl_device.setStyleSheet("color: #93a0b8; font-size: 12px;")
