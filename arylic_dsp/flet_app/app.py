@@ -144,10 +144,14 @@ class Bp1048FletApp:
         self._rc_method: str = "mmm"  # "mmm" (pink noise figure-8) or "sweep" (log sweep)
         self._rc_use_remote_mic: bool = False
         self.remote_mic = rmic.RemoteMicServer(port=8766)
+        self._wiz_step: int = 1
+        self._rc_measuring: bool = False
+        self._rc_prog_val: float = 0.0
+        self._rc_prog_lbl: str = ""
         self._rc_in_dev: int | None = None
         self._rc_out_dev: int | None = None
         self._rc_target_mode: str = "flat"
-        self._rc_status_text: str = "Wybierz metodę (MMM 'ósemki' lub Sweep), ustaw mikrofon w miejscu odsłuchu i zmierz kanał Lewy oraz Prawy."
+        self._rc_status_text: str = "Uruchom Kreator powyżej — poprowadzi Cię krok po kroku (na PC, Androidzie i ekranie iPhone'a 16)."
 
         self._setup_page()
         self._build_shell()
@@ -1166,6 +1170,25 @@ class Bp1048FletApp:
                 )
 
         self.lbl_rc_status = ft.Text(self._rc_status_text, size=12, color=T.TEXT_SECONDARY)
+        self.rc_prog_bar = ft.ProgressBar(
+            value=self._rc_prog_val,
+            visible=self._rc_measuring,
+            color=T.ACCENT_GREEN,
+            bgcolor=T.BG_ELEVATED,
+            height=10,
+            border_radius=99,
+        )
+        self.rc_prog_txt = ft.Text(
+            self._rc_prog_lbl,
+            size=13,
+            weight=ft.FontWeight.W_700,
+            color=T.ACCENT_GREEN if self._rc_measuring else T.TEXT_SECONDARY,
+            visible=bool(self._rc_prog_lbl),
+        )
+
+        # Guided Step-by-Step Wizard Card (synced live with iPhone 16 Safari!)
+        wiz_card = self._build_rc_wizard_card(before_l, before_r)
+
         step1_hint = (
             "Krok 1 — Pomiar PRZED (MMM: podczas 12 s szumu powoli zataczaj mikrofonem ósemki wokół głowy):"
             if self._rc_method == "mmm"
@@ -1179,11 +1202,12 @@ class Bp1048FletApp:
         cal_btn_txt = "Kalibruj i wgraj do Arylica" if self.full_state else "Oblicz korekcję (tryb Samochód / offline)"
 
         controls: list[ft.Control] = [
+            wiz_card,
             T.card(
                 content=ft.Column(
                     spacing=10,
                     controls=[
-                        ft.Text("Pomiar pokoju / auta, kalibracja i weryfikacja (Room EQ)", size=16, weight=ft.FontWeight.W_700),
+                        ft.Text("Ustawienia pomiaru i panel zaawansowany", size=15, weight=ft.FontWeight.W_700),
                         *(
                             [ft.Text(f"⚠ {err_msg}", color=T.ACCENT_AMBER, size=12)]
                             if err_msg
@@ -1212,19 +1236,21 @@ class Bp1048FletApp:
                                     f"+ Zmierz LEWY przed ({len(self._rc_before_l_list)})",
                                     bgcolor=T.ACCENT_BLUE,
                                     color=T.TEXT_PRIMARY,
+                                    disabled=self._rc_measuring,
                                     on_click=lambda _: self.page.run_task(self._async_measure_channel, "L", False),
                                 ),
                                 ft.Button(
                                     f"+ Zmierz PRAWY przed ({len(self._rc_before_r_list)})",
                                     bgcolor=T.ACCENT_BLUE,
                                     color=T.TEXT_PRIMARY,
+                                    disabled=self._rc_measuring,
                                     on_click=lambda _: self.page.run_task(self._async_measure_channel, "R", False),
                                 ),
                                 ft.Button(
                                     cal_btn_txt,
                                     bgcolor=T.ACCENT_GREEN,
                                     color="#09120B",
-                                    disabled=not (before_l and before_r),
+                                    disabled=self._rc_measuring or not (before_l and before_r),
                                     on_click=lambda _: self.page.run_task(self._async_calibrate_and_apply, False),
                                 ),
                                 ft.OutlinedButton(
@@ -1241,17 +1267,19 @@ class Bp1048FletApp:
                             controls=[
                                 ft.OutlinedButton(
                                     "Weryfikuj LEWY (po)" + (" ✓" if self._rc_after_l else ""),
+                                    disabled=self._rc_measuring,
                                     on_click=lambda _: self.page.run_task(self._async_measure_channel, "L", True),
                                 ),
                                 ft.OutlinedButton(
                                     "Weryfikuj PRAWY (po)" + (" ✓" if self._rc_after_r else ""),
+                                    disabled=self._rc_measuring,
                                     on_click=lambda _: self.page.run_task(self._async_measure_channel, "R", True),
                                 ),
                                 ft.Button(
                                     "Dostrojenie (iteracja +1)",
                                     bgcolor=T.ACCENT_PURPLE,
                                     color=T.TEXT_PRIMARY,
-                                    disabled=not (self._rc_after_l and self._rc_after_r and self._rc_last_corr_l is not None),
+                                    disabled=self._rc_measuring or not (self._rc_after_l and self._rc_after_r and self._rc_last_corr_l is not None),
                                     on_click=lambda _: self.page.run_task(self._async_calibrate_and_apply, True),
                                 ),
                             ],
@@ -1282,6 +1310,167 @@ class Bp1048FletApp:
             )
         ]
         return ft.Column(controls=controls, spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
+
+    def _build_rc_wizard_card(self, before_l: Any, before_r: Any) -> ft.Control:
+        """Step-by-step guided measurement & verification wizard, synced live to iPhone 16 Safari."""
+        step = self._wiz_step
+        is_mmm = self._rc_method == "mmm"
+        dur_txt = "12 s (kręcenie ósemek MMM)" if is_mmm else "4 s (Sweep)"
+        has_arylic = bool(self.full_state and self.device.connected)
+
+        steps_meta = {
+            1: (
+                "Krok 1 / 5 • Przygotowanie",
+                "Przygotuj system i mikrofon",
+                "1) Wyłącz efekty 3D / Stereo Widen / Loudness w DSP lub radiu.\n"
+                "2) Ustaw normalną głośność słuchania i wycisz muzykę.\n"
+                "3) Jeśli używasz iPhone'a 16: włącz przełącznik poniżej i otwórz link w Safari.",
+            ),
+            2: (
+                "Krok 2 / 5 • Pomiar LEWY (PRZED)",
+                f"Zmierz kanał LEWY — {dur_txt}",
+                "Usiądź na miejscu odsłuchu (fotel kierowcy / kanapa), trzymaj dolny mikrofon na wysokości uszu. "
+                + ("Po odliczaniu 3..2..1 powoli zataczaj ósemki (lewo ↔ środek ↔ prawo) wokół głowy przez 12 s!" if is_mmm else "Po odliczaniu 3..2..1 trzymaj mikrofon nieruchomo przez 4 s."),
+            ),
+            3: (
+                "Krok 3 / 5 • Pomiar PRAWY (PRZED)",
+                f"Zmierz kanał PRAWY — {dur_txt}",
+                "Pozostań w tej samej pozycji odsłuchowej. "
+                + ("Po odliczaniu 3..2..1 powoli zataczaj ósemki wokół głowy w tym samym zakresie co dla lewego kanału!" if is_mmm else "Po odliczaniu 3..2..1 trzymaj mikrofon nieruchomo przez 4 s."),
+            ),
+            4: (
+                "Krok 4 / 5 • Wyliczenie i nałożenie korekcji",
+                "Kalibracja DSP / Tabela 30 pasm",
+                "Kliknij poniżej, aby wyliczyć korekcję. "
+                + ("Aplikacja automatycznie wgra filtry Main+Left+Right oraz wyrówna głośność L/R do Arylica." if has_arylic else "Następnie otwórz Tabelę EQ 30 pasm i przepisz wartości dB na suwaki radia samochodowego."),
+            ),
+            5: (
+                "Krok 5 / 5 • Weryfikacja PO korekcji",
+                "Sprawdź efekt i dostrój filtry",
+                "Zrób pomiar weryfikacyjny LEWY i PRAWY (znów kręcąc ósemki MMM), aby zobaczyć wykres PRZED vs PO oraz poprawę stereofonii. "
+                "Jeśli chcesz jeszcze precyzyjniej — kliknij 'Dostrojenie (iteracja +1)'!",
+            ),
+        }
+        badge, title, desc = steps_meta.get(step, steps_meta[1])
+        self.remote_mic.set_wizard_state(badge, title, desc.replace("\n", " "))
+
+        action_btns: list[ft.Control] = []
+        if step == 1:
+            action_btns.append(
+                ft.Button("Rozpocznij → Krok 2 (LEWY)", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self._set_wiz_step(2))
+            )
+        elif step == 2:
+            action_btns.append(
+                ft.Button(
+                    "▶ Start pomiaru LEWY (3..2..1)",
+                    bgcolor=T.ACCENT_BLUE,
+                    color=T.TEXT_PRIMARY,
+                    disabled=self._rc_measuring,
+                    on_click=lambda _: self.page.run_task(self._async_measure_channel, "L", False, True),
+                )
+            )
+            if before_l:
+                action_btns.append(ft.OutlinedButton("Dalej → Krok 3 (PRAWY)", on_click=lambda _: self._set_wiz_step(3)))
+        elif step == 3:
+            action_btns.append(
+                ft.Button(
+                    "▶ Start pomiaru PRAWY (3..2..1)",
+                    bgcolor=T.ACCENT_BLUE,
+                    color=T.TEXT_PRIMARY,
+                    disabled=self._rc_measuring,
+                    on_click=lambda _: self.page.run_task(self._async_measure_channel, "R", False, True),
+                )
+            )
+            if before_r:
+                action_btns.append(ft.OutlinedButton("Dalej → Krok 4 (Kalibracja)", on_click=lambda _: self._set_wiz_step(4)))
+        elif step == 4:
+            action_btns.append(
+                ft.Button(
+                    "⚡ Kalibruj i wgraj do Arylica" if has_arylic else "⚡ Wylicz korekcję (Samochód)",
+                    bgcolor=T.ACCENT_GREEN,
+                    color="#09120B",
+                    disabled=self._rc_measuring or not (before_l and before_r),
+                    on_click=lambda _: self.page.run_task(self._async_calibrate_and_apply, False, True),
+                )
+            )
+            if before_l and before_r:
+                action_btns.append(ft.OutlinedButton("Pokaż tabelę 30 pasm (Samochód)", on_click=lambda _: self._open_car_30band_eq_dialog()))
+            if self._rc_iteration > 0:
+                action_btns.append(ft.OutlinedButton("Dalej → Krok 5 (Weryfikacja PO)", on_click=lambda _: self._set_wiz_step(5)))
+        elif step == 5:
+            action_btns.append(
+                ft.Button(
+                    "▶ Weryfikuj LEWY (po)" + (" ✓" if self._rc_after_l else ""),
+                    bgcolor=T.ACCENT_BLUE,
+                    color=T.TEXT_PRIMARY,
+                    disabled=self._rc_measuring,
+                    on_click=lambda _: self.page.run_task(self._async_measure_channel, "L", True, False),
+                )
+            )
+            action_btns.append(
+                ft.Button(
+                    "▶ Weryfikuj PRAWY (po)" + (" ✓" if self._rc_after_r else ""),
+                    bgcolor=T.ACCENT_BLUE,
+                    color=T.TEXT_PRIMARY,
+                    disabled=self._rc_measuring,
+                    on_click=lambda _: self.page.run_task(self._async_measure_channel, "R", True, False),
+                )
+            )
+            if self._rc_after_l and self._rc_after_r and self._rc_last_corr_l is not None:
+                action_btns.append(
+                    ft.Button(
+                        "✨ Dostrojenie (iteracja +1)",
+                        bgcolor=T.ACCENT_PURPLE,
+                        color=T.TEXT_PRIMARY,
+                        disabled=self._rc_measuring,
+                        on_click=lambda _: self.page.run_task(self._async_calibrate_and_apply, True, False),
+                    )
+                )
+                if not has_arylic:
+                    action_btns.append(ft.OutlinedButton("Zaktualizowana tabela 30 pasm", on_click=lambda _: self._open_car_30band_eq_dialog()))
+
+        nav_pills = [
+            ft.Container(
+                padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+                border_radius=T.RADIUS_PILL,
+                bgcolor=T.ACCENT_BLUE if step == i else T.BG_ELEVATED,
+                ink=True,
+                on_click=lambda _e, s=i: self._set_wiz_step(s),
+                content=ft.Text(f"{i}", size=11, weight=ft.FontWeight.W_700, color=T.TEXT_PRIMARY if step == i else T.TEXT_SECONDARY),
+            )
+            for i in range(1, 6)
+        ]
+
+        return ft.Container(
+            bgcolor="#121826",
+            border=ft.Border.all(1.5, T.ACCENT_BLUE),
+            border_radius=14,
+            padding=14,
+            content=ft.Column(
+                spacing=8,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        wrap=True,
+                        spacing=8,
+                        controls=[
+                            ft.Text(badge, size=12, weight=ft.FontWeight.W_700, color=T.ACCENT_BLUE),
+                            ft.Row(controls=nav_pills, spacing=4, tight=True),
+                        ],
+                    ),
+                    ft.Text(title, size=17, weight=ft.FontWeight.W_700, color=T.TEXT_PRIMARY),
+                    ft.Text(desc, size=12, color=T.TEXT_SECONDARY),
+                    self.rc_prog_txt,
+                    self.rc_prog_bar,
+                    ft.Row(wrap=True, spacing=8, controls=action_btns),
+                ],
+            ),
+        )
+
+    def _set_wiz_step(self, step: int) -> None:
+        self._wiz_step = max(1, min(5, int(step)))
+        self._render_active_tab()
+        self.page.update()
 
     def _set_rc_method(self, method: str) -> None:
         self._rc_method = method
@@ -1423,20 +1612,77 @@ class Bp1048FletApp:
         )
         self.page.show_dialog(dlg)
 
-    async def _async_measure_channel(self, channel: str, verify_after: bool = False) -> None:
+    async def _async_measure_channel(
+        self, channel: str, verify_after: bool = False, auto_advance: bool = False
+    ) -> None:
+        if self._rc_measuring:
+            return
+        self._rc_measuring = True
         is_mmm = self._rc_method == "mmm"
+        dur_s = 12.0 if is_mmm else 4.0
         mode_lbl = "WERYFIKACJA PO" if verify_after else "PRZED korekcją"
         src_lbl = "iPhone 16 (Wi-Fi)" if self._rc_use_remote_mic else "lokalny mikrofon"
-        if is_mmm:
-            self._rc_status_text = (
-                f"Trwa pomiar MMM {channel} [{mode_lbl} • {src_lbl}] — 12 s różowego szumu. "
-                f"Zataczaj powolne ÓSEMKI mikrofonem wokół głowy!"
-            )
-        else:
-            self._rc_status_text = f"Trwa pomiar Sweep {channel} [{mode_lbl} • {src_lbl}] — 4 s... Zachowaj ciszę."
-        self._render_active_tab()
-        self.page.update()
+
         try:
+            # 3-second preparation countdown (synced to both app & iPhone Safari!)
+            for sec in (3, 2, 1):
+                self._rc_prog_val = 0.0
+                self._rc_prog_lbl = f"Przygotuj mikrofon ({channel} • {mode_lbl})... start za {sec} s"
+                self.remote_mic.set_wizard_state(
+                    f"Odliczanie • Kanał {channel}",
+                    f"Start za {sec}...",
+                    "Ustaw dolny mikrofon na wysokości uszu i zachowaj ciszę.",
+                    phase=f"⏱ Start za {sec} s...",
+                )
+                self._render_active_tab()
+                self.page.update()
+                await asyncio.sleep(0.85)
+
+            self._rc_status_text = (
+                f"Trwa pomiar MMM {channel} [{mode_lbl} • {src_lbl}] — 12 s różowego szumu. Zataczaj powolne ÓSEMKI wokół głowy!"
+                if is_mmm
+                else f"Trwa pomiar Sweep {channel} [{mode_lbl} • {src_lbl}] — 4 s... Trzymaj mikrofon nieruchomo."
+            )
+            self._render_active_tab()
+            self.page.update()
+
+            stop_ticker = asyncio.Event()
+
+            async def _progress_ticker() -> None:
+                import time as _t
+                t0 = _t.monotonic()
+                while not stop_ticker.is_set():
+                    el = _t.monotonic() - t0
+                    frac = min(1.0, max(0.0, el / dur_s))
+                    rem = max(0.0, dur_s - el)
+                    if is_mmm:
+                        w = (el / 4.0) * math.pi * 2.0
+                        x = math.sin(w)
+                        y = math.sin(2.0 * w)
+                        if x < -0.35:
+                            cue = "⬅ Przesuń mikrofon w LEWO wokół głowy"
+                        elif x > 0.35:
+                            cue = "➡ Przesuń mikrofon w PRAWO wokół głowy"
+                        elif y < 0:
+                            cue = "⬆ Przejdź przez ŚRODEK lekko w GÓRĘ"
+                        else:
+                            cue = "⬇ Przejdź przez ŚRODEK lekko w DÓŁ"
+                        lbl = f"{int(frac * 100)}% • Pozostało {rem:.1f} s  |  {cue}"
+                    else:
+                        lbl = f"{int(frac * 100)}% • Pozostało {rem:.1f} s  |  Trzymaj mikrofon nieruchomo..."
+                    self._rc_prog_val = frac
+                    self._rc_prog_lbl = lbl
+                    try:
+                        self.rc_prog_bar.value = frac
+                        self.rc_prog_bar.visible = True
+                        self.rc_prog_txt.value = lbl
+                        self.rc_prog_txt.visible = True
+                        self.rc_prog_bar.update()
+                        self.rc_prog_txt.update()
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.14)
+
             def _run() -> rc.SweepMeasurement:
                 saved_en: list[tuple[int, int]] = []
                 # Bypass EQ blocks during BEFORE measurement so we measure the raw room
@@ -1454,6 +1700,7 @@ class Bp1048FletApp:
                                 duration_s=12.2,
                                 label=f"MMM {channel} ({mode_lbl})",
                                 playback_fn=lambda: rc.play_only_stereo(stereo, output_device=self._rc_out_dev),
+                                is_mmm=True,
                             )
                         else:
                             rec = rc.play_and_record_mmm(
@@ -1471,6 +1718,7 @@ class Bp1048FletApp:
                                 duration_s=4.5,
                                 label=f"Sweep {channel} ({mode_lbl})",
                                 playback_fn=lambda: rc.play_only_stereo(stereo, output_device=self._rc_out_dev),
+                                is_mmm=False,
                             )
                         else:
                             rec, inv = rc.play_and_record_sweep(
@@ -1487,7 +1735,16 @@ class Bp1048FletApp:
                         except Exception:
                             pass
 
-            meas = await asyncio.to_thread(_run)
+            ticker_task = asyncio.create_task(_progress_ticker())
+            try:
+                meas = await asyncio.to_thread(_run)
+            finally:
+                stop_ticker.set()
+                try:
+                    await ticker_task
+                except Exception:
+                    pass
+
             if verify_after:
                 if channel == "L":
                     self._rc_after_l = meas
@@ -1496,22 +1753,29 @@ class Bp1048FletApp:
             else:
                 if channel == "L":
                     self._rc_before_l_list.append(meas)
+                    if auto_advance and self._wiz_step == 2:
+                        self._wiz_step = 3
                 else:
                     self._rc_before_r_list.append(meas)
+                    if auto_advance and self._wiz_step == 3:
+                        self._wiz_step = 4
 
             mn, mx = float(meas.curve_db.min()), float(meas.curve_db.max())
             t_info = "" if math.isnan(meas.peak_time_ms) else f", impuls {meas.peak_time_ms:.2f} ms"
             self._rc_status_text = f"Zakończono pomiar {channel} ({mode_lbl}): odchyłki {mn:+.1f} .. {mx:+.1f} dB{t_info}."
-            self._render_active_tab()
+            self._rc_prog_lbl = f"✓ Pomiar kanału {channel} ({mode_lbl}) zakończony!"
+            self._rc_prog_val = 1.0
             self._toast(f"Zmierzono kanał {channel}!")
-            self.page.update()
         except Exception as exc:
             self._rc_status_text = f"Błąd pomiaru kanału {channel}: {exc}"
-            self._render_active_tab()
+            self._rc_prog_lbl = f"⚠ Błąd pomiaru: {exc}"
             self._toast(f"Błąd pomiaru: {exc}", T.ACCENT_RED)
+        finally:
+            self._rc_measuring = False
+            self._render_active_tab()
             self.page.update()
 
-    async def _async_calibrate_and_apply(self, refine: bool = False) -> None:
+    async def _async_calibrate_and_apply(self, refine: bool = False, auto_advance: bool = False) -> None:
         if refine:
             if not (self._rc_after_l and self._rc_after_r and self._rc_last_corr_l is not None):
                 return
@@ -1579,6 +1843,8 @@ class Bp1048FletApp:
                 self._toast("Wyliczono korekcję! Otwórz 'Tabela EQ 30 pasm (Samochód)'.")
 
             self.eq_draft = None
+            if auto_advance and self._wiz_step == 4:
+                self._wiz_step = 5
             self._render_active_tab()
             self.page.update()
         except Exception as exc:
