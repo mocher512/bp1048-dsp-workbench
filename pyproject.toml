@@ -13,6 +13,7 @@ dependencies = [
 desktop = [
     "hidapi>=0.14.0",
     "scipy>=1.11.0",
+    "sounddevice>=0.4.6",
 ]
 
 [tool.flet]
@@ -42,10 +43,12 @@ features = [
 dependencies = [
     "hidapi>=0.14.0",
     "scipy>=1.11.0",
+    "sounddevice>=0.4.6",
 ]
 
 [tool.flet.linux]
 dependencies = [
     "hidapi>=0.14.0",
     "scipy>=1.11.0",
+    "sounddevice>=0.4.6",
 ]

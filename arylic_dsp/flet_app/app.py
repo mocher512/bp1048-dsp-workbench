@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import math
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,8 +19,24 @@ from .. import room_correction as rc
 from ..hid_transport import ArylicDspDevice
 from . import theme as T
 from .eq_canvas import PeqCanvasChart
+from .room_chart import RoomMeasurementChart
 
 FILTER_CODES = ["PK", "LS", "HS", "LP", "HP", "BP", "NH"]
+FILTER_LABELS = {
+    "PK": "Peaking (PK)",
+    "LS": "Low Shelf (LS)",
+    "HS": "High Shelf (HS)",
+    "LP": "Low Pass (LP)",
+    "HP": "High Pass (HP)",
+    "BP": "Band Pass (BP)",
+    "NH": "Notch (NH)",
+}
+
+
+def _q_to_oct(q: float) -> float:
+    """Convert filter Q factor to bandwidth in octaves."""
+    q_safe = max(0.05, float(q))
+    return (2.0 / math.log(2.0)) * math.asinh(1.0 / (2.0 * q_safe))
 
 
 def _pm_control(
@@ -114,13 +131,18 @@ class Bp1048FletApp:
         self.show_main_sum: bool = True
         self._gain_tasks: dict[int, asyncio.Task[Any]] = {}
         self._filter_setters: dict[int, tuple[Callable[[Any], None], Callable[[Any], None]]] = {}
-        self._rc_meas_l: Any = None
-        self._rc_meas_r: Any = None
+        self._rc_before_l_list: list[rc.SweepMeasurement] = []
+        self._rc_before_r_list: list[rc.SweepMeasurement] = []
+        self._rc_after_l: rc.SweepMeasurement | None = None
+        self._rc_after_r: rc.SweepMeasurement | None = None
+        self._rc_last_corr_l: Any = None
+        self._rc_last_corr_r: Any = None
+        self._rc_iteration: int = 0
         self._rc_mic_cal: tuple[Any, Any] | None = None
         self._rc_in_dev: int | None = None
         self._rc_out_dev: int | None = None
         self._rc_target_mode: str = "flat"
-        self._rc_status_text: str = "Podłącz mikrofon (interfejs audio na PC lub mikrofon telefonu) i zmierz kanał Lewy oraz Prawy."
+        self._rc_status_text: str = "Postaw mikrofon w miejscu odsłuchu (wysokość uszu). Pomiar 'Przed' automatycznie wyłączy EQ na czas sweepa."
 
         self._setup_page()
         self._build_shell()
@@ -334,7 +356,7 @@ class Bp1048FletApp:
         page_h = float(self.page.height or 820)
         if mobile:
             return max(300.0, min(720.0, page_w - 48.0)), 250.0
-        chart_w = max(420.0, min(860.0, page_w - 585.0))
+        chart_w = max(380.0, min(860.0, page_w - 705.0))
         chart_h = max(260.0, min(460.0, page_h - 320.0))
         return chart_w, chart_h
 
@@ -618,7 +640,9 @@ class Bp1048FletApp:
                     )
                     no_gain = flt["type"] in ("LP", "HP", "BP", "NH")
                     gain_txt = "—" if no_gain else f"{float(flt['gain_db']):+.2f} dB"
-                    summary = f"{flt['type']}  •  {int(flt['freq_hz'])} Hz  •  Q {float(flt['q']):.3f}  •  {gain_txt}"
+                    type_lbl = FILTER_LABELS.get(flt["type"], flt["type"])
+                    q_val = float(flt["q"])
+                    summary = f"{type_lbl}  •  {int(flt['freq_hz'])} Hz  •  Q {q_val:.3f} ({_q_to_oct(q_val):.2f} oct)  •  {gain_txt}"
                     filter_rows.append(
                         ft.Container(
                             padding=ft.Padding.symmetric(horizontal=8, vertical=6),
@@ -653,14 +677,14 @@ class Bp1048FletApp:
                 )
                 dd_type = ft.Dropdown(
                     value=flt["type"],
-                    width=68,
+                    width=142,
                     dense=True,
                     text_size=11,
-                    content_padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+                    content_padding=ft.Padding.symmetric(horizontal=8, vertical=2),
                     bgcolor=T.BG_ELEVATED,
                     border_color=T.BORDER_SUBTLE,
                     border_radius=8,
-                    options=[ft.DropdownOption(key=c, text=c) for c in FILTER_CODES],
+                    options=[ft.DropdownOption(key=c, text=FILTER_LABELS[c]) for c in FILTER_CODES],
                     on_select=lambda e, r=idx: self._on_filter_type_edit(r, str(e.control.value)),
                 )
                 pm_freq, set_freq = _pm_control(
@@ -673,6 +697,22 @@ class Bp1048FletApp:
                     width=60,
                     on_change=lambda v, r=idx: self._on_filter_edit(r, "freq_hz", int(v)),
                 )
+                lbl_oct = ft.Text(
+                    f"{_q_to_oct(float(flt['q'])):.2f} oct",
+                    width=48,
+                    size=10,
+                    color=T.TEXT_SECONDARY,
+                    text_align=ft.TextAlign.CENTER,
+                )
+
+                def _on_q_change(v: float | int, r: int = idx, lo: ft.Text = lbl_oct) -> None:
+                    lo.value = f"{_q_to_oct(float(v)):.2f} oct"
+                    try:
+                        lo.update()
+                    except Exception:
+                        pass
+                    self._on_filter_edit(r, "q", float(v))
+
                 pm_q, _ = _pm_control(
                     float(flt["q"]),
                     is_float=True,
@@ -681,7 +721,7 @@ class Bp1048FletApp:
                     step=0.001,
                     decimals=3,
                     width=56,
-                    on_change=lambda v, r=idx: self._on_filter_edit(r, "q", float(v)),
+                    on_change=_on_q_change,
                 )
                 pm_gain, set_gain = _pm_control(
                     float(flt["gain_db"]),
@@ -710,6 +750,7 @@ class Bp1048FletApp:
                                 dd_type,
                                 pm_freq,
                                 pm_q,
+                                lbl_oct,
                                 pm_gain,
                             ],
                         ),
@@ -739,7 +780,7 @@ class Bp1048FletApp:
             ),
         )
         if not mobile:
-            filters_card.width = 515
+            filters_card.width = 648
 
         main_area = (
             ft.Column(controls=[chart_card, filters_card], spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
@@ -895,15 +936,25 @@ class Bp1048FletApp:
         chk_en = ft.Checkbox(label="Filtr aktywny (ON)", value=bool(cur["enabled"]), on_change=lambda e: cur.__setitem__("enabled", bool(e.control.value)))
         dd_t = ft.Dropdown(
             value=cur["type"],
-            width=140,
+            width=190,
             dense=True,
             bgcolor=T.BG_ELEVATED,
             border_color=T.BORDER_SUBTLE,
-            options=[ft.DropdownOption(key=c, text=c) for c in FILTER_CODES],
+            options=[ft.DropdownOption(key=c, text=FILTER_LABELS[c]) for c in FILTER_CODES],
             on_select=lambda e: cur.__setitem__("type", str(e.control.value)),
         )
+        lbl_oct_dlg = ft.Text(f"({_q_to_oct(float(cur['q'])):.2f} oct)", size=12, color=T.TEXT_SECONDARY)
+
+        def _on_q_dlg(v: float | int) -> None:
+            cur["q"] = float(v)
+            lbl_oct_dlg.value = f"({_q_to_oct(float(v)):.2f} oct)"
+            try:
+                lbl_oct_dlg.update()
+            except Exception:
+                pass
+
         pm_f, _ = _pm_control(int(cur["freq_hz"]), is_float=False, min_val=10, max_val=24000, step=1, suffix=" Hz", width=86, on_change=lambda v: cur.__setitem__("freq_hz", int(v)))
-        pm_q, _ = _pm_control(float(cur["q"]), is_float=True, min_val=0.05, max_val=30.0, step=0.001, decimals=3, width=86, on_change=lambda v: cur.__setitem__("q", float(v)))
+        pm_q, _ = _pm_control(float(cur["q"]), is_float=True, min_val=0.05, max_val=30.0, step=0.001, decimals=3, width=86, on_change=_on_q_dlg)
         pm_g, _ = _pm_control(float(cur["gain_db"]), is_float=True, min_val=-24.0, max_val=24.0, step=0.01, decimals=2, suffix=" dB", width=86, on_change=lambda v: cur.__setitem__("gain_db", float(v)))
 
         def _save(_e: Any) -> None:
@@ -921,7 +972,7 @@ class Bp1048FletApp:
                     chk_en,
                     ft.Row(controls=[ft.Text("Typ:", width=90, color=T.TEXT_SECONDARY), dd_t]),
                     ft.Row(controls=[ft.Text("Częstotl.:", width=90, color=T.TEXT_SECONDARY), pm_f]),
-                    ft.Row(controls=[ft.Text("Q:", width=90, color=T.TEXT_SECONDARY), pm_q]),
+                    ft.Row(controls=[ft.Text("Q / Oktawy:", width=90, color=T.TEXT_SECONDARY), pm_q, lbl_oct_dlg], spacing=6),
                     ft.Row(controls=[ft.Text("Gain:", width=90, color=T.TEXT_SECONDARY), pm_g]),
                 ],
             ),
@@ -933,7 +984,7 @@ class Bp1048FletApp:
         self.page.show_dialog(dlg)
 
     # -----------------------------------------------------------------------
-    # TAB 1: Room Correction (Acoustic Sweep + Calibration for PC & Android)
+    # TAB 1: Room Correction (Multi-point Measurement + Before/After Verification + Refinement)
     # -----------------------------------------------------------------------
     def _build_tab_room_correction(self) -> ft.Control:
         devs = rc.list_audio_devices()
@@ -947,11 +998,14 @@ class Bp1048FletApp:
             arylic_out = next((o for o in outputs if "up2stream" in o["name"].lower() or "arylic" in o["name"].lower()), None)
             self._rc_out_dev = (arylic_out or outputs[0])["id"]
 
+        mobile = self._is_mobile()
+        dd_w = max(260, int((self.page.width or 380) - 56)) if mobile else None
         dd_in = ft.Dropdown(
             label="Wejście audio (mikrofon / interfejs)",
             value=str(self._rc_in_dev) if self._rc_in_dev is not None else None,
             dense=True,
-            expand=True,
+            expand=not mobile,
+            width=dd_w,
             bgcolor=T.BG_ELEVATED,
             border_color=T.BORDER_SUBTLE,
             options=[ft.DropdownOption(key=str(d["id"]), text=d["name"]) for d in inputs],
@@ -961,11 +1015,17 @@ class Bp1048FletApp:
             label="Wyjście audio (Arylic USB Audio)",
             value=str(self._rc_out_dev) if self._rc_out_dev is not None else None,
             dense=True,
-            expand=True,
+            expand=not mobile,
+            width=dd_w,
             bgcolor=T.BG_ELEVATED,
             border_color=T.BORDER_SUBTLE,
             options=[ft.DropdownOption(key=str(d["id"]), text=d["name"]) for d in outputs],
             on_select=lambda e: setattr(self, "_rc_out_dev", int(e.control.value)),
+        )
+        audio_dev_picker = (
+            ft.Column(controls=[dd_in, dd_out], spacing=8)
+            if mobile
+            else ft.Row(controls=[dd_in, dd_out], spacing=8)
         )
         dd_target = ft.Dropdown(
             label="Krzywa docelowa",
@@ -982,66 +1042,146 @@ class Bp1048FletApp:
             on_select=lambda e: setattr(self, "_rc_target_mode", str(e.control.value)),
         )
 
-        self.lbl_rc_status = ft.Text(self._rc_status_text, size=12, color=T.TEXT_SECONDARY)
-        l_ok = self._rc_meas_l is not None
-        r_ok = self._rc_meas_r is not None
+        before_l = rc.average_measurements(self._rc_before_l_list) if self._rc_before_l_list else None
+        before_r = rc.average_measurements(self._rc_before_r_list) if self._rc_before_r_list else None
         cal_ok = self._rc_mic_cal is not None
+
+        # Before vs After comparison chart
+        chart_w = max(320.0, min(880.0, float(self.page.width or 1200) - 64.0))
+        room_chart = RoomMeasurementChart(width=chart_w, height=230 if self._is_mobile() else 260)
+        room_chart.render(
+            eq_opt.DEFAULT_FREQS,
+            before_l=before_l.curve_db if before_l else None,
+            before_r=before_r.curve_db if before_r else None,
+            after_l=self._rc_after_l.curve_db if self._rc_after_l else None,
+            after_r=self._rc_after_r.curve_db if self._rc_after_r else None,
+        )
+
+        # Metrics summary card (Before vs After + Stereo + Distance)
+        metrics_controls: list[ft.Control] = []
+        if before_l and before_r:
+            m_before = rc.compute_room_metrics(before_l, before_r, self._rc_target_mode)
+            dist = m_before["dist_diff_cm"]
+            if abs(dist) < 1.5:
+                dist_hint = f"Odległość L/R: idealnie równa ({dist:+.1f} cm)"
+            elif dist > 0:
+                dist_hint = f"Prawa kolumna jest bliżej o ~{abs(dist):.1f} cm ({abs(m_before['time_diff_ms']):.2f} ms) — odsuń lekko prawą dla idealnej fazy"
+            else:
+                dist_hint = f"Lewa kolumna jest bliżej o ~{abs(dist):.1f} cm ({abs(m_before['time_diff_ms']):.2f} ms) — odsuń lekko lewą dla idealnej fazy"
+
+            if self._rc_after_l and self._rc_after_r:
+                m_after = rc.compute_room_metrics(self._rc_after_l, self._rc_after_r, self._rc_target_mode)
+                metrics_controls.append(
+                    ft.Text(
+                        f"PRZED → PO korekcji (iteracja {self._rc_iteration}):\n"
+                        f"• Odchyłka od celu (RMSE):  Lewy {m_before['rmse_l_db']} dB → {m_after['rmse_l_db']} dB  |  Prawy {m_before['rmse_r_db']} dB → {m_after['rmse_r_db']} dB\n"
+                        f"• Zgodność stereofonii (L–R):  {m_before['stereo_match_rmse_db']} dB → {m_after['stereo_match_rmse_db']} dB\n"
+                        f"• Balans głośności L vs R:  {m_before['level_balance_lr_db']:+.2f} dB → {m_after['level_balance_lr_db']:+.2f} dB\n"
+                        f"• {dist_hint}",
+                        size=12,
+                        color=T.ACCENT_GREEN,
+                    )
+                )
+            else:
+                metrics_controls.append(
+                    ft.Text(
+                        f"Pomiar PRZED korekcją (L: {len(self._rc_before_l_list)} pkt, R: {len(self._rc_before_r_list)} pkt):\n"
+                        f"• Odchyłka od celu (RMSE):  Lewy {m_before['rmse_l_db']} dB (max {m_before['max_dev_l_db']} dB)  |  Prawy {m_before['rmse_r_db']} dB (max {m_before['max_dev_r_db']} dB)\n"
+                        f"• Zgodność stereofonii (L–R):  {m_before['stereo_match_rmse_db']} dB  |  Balans L vs R: {m_before['level_balance_lr_db']:+.2f} dB\n"
+                        f"• {dist_hint}",
+                        size=12,
+                        color=T.TEXT_PRIMARY,
+                    )
+                )
+
+        self.lbl_rc_status = ft.Text(self._rc_status_text, size=12, color=T.TEXT_SECONDARY)
 
         controls: list[ft.Control] = [
             T.card(
                 content=ft.Column(
                     spacing=10,
                     controls=[
-                        ft.Text("Pomiar pokoju i automatyczna kalibracja (Room EQ)", size=16, weight=ft.FontWeight.W_700),
-                        ft.Text(
-                            "Generuje logarytmiczny sweep 20 Hz – 20 kHz (4 s) osobno na kanał Lewy i Prawy, "
-                            "wylicza charakterystykę pokoju i automatycznie rozkłada korekcję na Main(10) + Left(10) + Right(10) DSP.",
-                            size=12,
-                            color=T.TEXT_SECONDARY,
-                        ),
+                        ft.Text("Pomiar pokoju, kalibracja i weryfikacja (Room EQ)", size=16, weight=ft.FontWeight.W_700),
                         *(
                             [ft.Text(f"⚠ {err_msg}", color=T.ACCENT_AMBER, size=12)]
                             if err_msg
                             else []
                         ),
-                        ft.Row(controls=[dd_in], wrap=True),
-                        ft.Row(controls=[dd_out], wrap=True),
+                        audio_dev_picker,
                         ft.Row(
                             wrap=True,
-                            spacing=10,
+                            spacing=8,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                             controls=[
                                 dd_target,
                                 ft.OutlinedButton(
-                                    "Kalibracja mikrofonu (.cal)" + (" ✓" if cal_ok else ""),
+                                    "Kalibracja mikr. (.cal)" + (" ✓" if cal_ok else ""),
                                     on_click=lambda _: self._open_mic_cal_dialog(),
                                 ),
+                                ft.OutlinedButton("Wyczyść pomiary", on_click=lambda _: self._clear_rc_measurements()),
                             ],
                         ),
+                        ft.Text("Krok 1 — Pomiar PRZED korekcją (w miejscu odsłuchu, możesz zmierzyć 2–3 punkty wokół głowy):", size=12, color=T.TEXT_SECONDARY),
                         ft.Row(
                             wrap=True,
                             spacing=8,
                             controls=[
                                 ft.Button(
-                                    "1. Zmierz LEWY" + (" ✓" if l_ok else ""),
+                                    f"+ Zmierz LEWY przed ({len(self._rc_before_l_list)})",
                                     bgcolor=T.ACCENT_BLUE,
                                     color=T.TEXT_PRIMARY,
-                                    on_click=lambda _: self.page.run_task(self._async_measure_channel, "L"),
+                                    on_click=lambda _: self.page.run_task(self._async_measure_channel, "L", False),
                                 ),
                                 ft.Button(
-                                    "2. Zmierz PRAWY" + (" ✓" if r_ok else ""),
+                                    f"+ Zmierz PRAWY przed ({len(self._rc_before_r_list)})",
                                     bgcolor=T.ACCENT_BLUE,
                                     color=T.TEXT_PRIMARY,
-                                    on_click=lambda _: self.page.run_task(self._async_measure_channel, "R"),
+                                    on_click=lambda _: self.page.run_task(self._async_measure_channel, "R", False),
                                 ),
                                 ft.Button(
-                                    "3. Kalibruj i wgraj do DSP (Main+L+R)",
+                                    "Kalibruj i wgraj (Main+L+R + balans)",
                                     bgcolor=T.ACCENT_GREEN,
                                     color="#09120B",
-                                    disabled=not (l_ok and r_ok),
-                                    on_click=lambda _: self.page.run_task(self._async_calibrate_and_apply),
+                                    disabled=not (before_l and before_r),
+                                    on_click=lambda _: self.page.run_task(self._async_calibrate_and_apply, False),
                                 ),
                             ],
+                        ),
+                        ft.Text("Krok 2 — Weryfikacja PO korekcji (z aktywnym EQ) i iteracyjne dostrojenie:", size=12, color=T.TEXT_SECONDARY),
+                        ft.Row(
+                            wrap=True,
+                            spacing=8,
+                            controls=[
+                                ft.OutlinedButton(
+                                    "Weryfikuj LEWY (po)" + (" ✓" if self._rc_after_l else ""),
+                                    on_click=lambda _: self.page.run_task(self._async_measure_channel, "L", True),
+                                ),
+                                ft.OutlinedButton(
+                                    "Weryfikuj PRAWY (po)" + (" ✓" if self._rc_after_r else ""),
+                                    on_click=lambda _: self.page.run_task(self._async_measure_channel, "R", True),
+                                ),
+                                ft.Button(
+                                    "Dostrojenie (iteracja +1)",
+                                    bgcolor=T.ACCENT_PURPLE,
+                                    color=T.TEXT_PRIMARY,
+                                    disabled=not (self._rc_after_l and self._rc_after_r and self._rc_last_corr_l is not None),
+                                    on_click=lambda _: self.page.run_task(self._async_calibrate_and_apply, True),
+                                ),
+                            ],
+                        ),
+                        room_chart.control,
+                        *(
+                            [
+                                ft.Container(
+                                    bgcolor="#122119" if (self._rc_after_l and self._rc_after_r) else T.BG_ELEVATED,
+                                    border=ft.Border.all(1, T.ACCENT_GREEN if (self._rc_after_l and self._rc_after_r) else T.BORDER_SUBTLE),
+                                    border_radius=10,
+                                    padding=10,
+                                    content=ft.Column(controls=metrics_controls, spacing=4),
+                                )
+                            ]
+                            if metrics_controls
+                            else []
                         ),
                         ft.Container(
                             bgcolor="#0B0D13",
@@ -1055,6 +1195,18 @@ class Bp1048FletApp:
             )
         ]
         return ft.Column(controls=controls, spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
+
+    def _clear_rc_measurements(self) -> None:
+        self._rc_before_l_list.clear()
+        self._rc_before_r_list.clear()
+        self._rc_after_l = None
+        self._rc_after_r = None
+        self._rc_last_corr_l = None
+        self._rc_last_corr_r = None
+        self._rc_iteration = 0
+        self._rc_status_text = "Wyczyszczono pomiary. Gotowy na nową serię."
+        self._render_active_tab()
+        self.page.update()
 
     def _open_mic_cal_dialog(self) -> None:
         tf = ft.TextField(
@@ -1095,30 +1247,49 @@ class Bp1048FletApp:
         )
         self.page.show_dialog(dlg)
 
-    async def _async_measure_channel(self, channel: str) -> None:
-        self._rc_status_text = f"Trwa pomiar kanału {channel} (odtwarzanie sweepa 20 Hz – 20 kHz, 4 s)... Zachowaj ciszę."
+    async def _async_measure_channel(self, channel: str, verify_after: bool = False) -> None:
+        mode_lbl = "WERYFIKACJA PO korekcji" if verify_after else "PRZED korekcją (EQ tymczasowo wyłączony)"
+        self._rc_status_text = f"Trwa pomiar kanału {channel} [{mode_lbl}] — sweep 4 s... Zachowaj ciszę."
         self._render_active_tab()
         self.page.update()
         try:
-            def _run() -> Any:
-                rec, inv = rc.play_and_record_sweep(
-                    channel=channel,
-                    input_device=self._rc_in_dev,
-                    output_device=self._rc_out_dev,
-                    duration_s=4.0,
-                )
-                return rc.analyze_sweep_recording(rec, inv, mic_cal=self._rc_mic_cal)
+            def _run() -> rc.SweepMeasurement:
+                saved_en: list[tuple[int, int]] = []
+                # Bypass EQ blocks during BEFORE measurement so we measure the raw room
+                if not verify_after and self.full_state and self.device.connected:
+                    for e in self._effects_by_type(proto.TYPE_EQ):
+                        if any(k in e["name"].lower() for k in ("main", "left", "right")) and e["state"].get("enabled"):
+                            saved_en.append((e["effect_id"], 1))
+                            self.device.write_param_u16(e["effect_id"], 0, 0)
+                try:
+                    rec, inv = rc.play_and_record_sweep(
+                        channel=channel,
+                        input_device=self._rc_in_dev,
+                        output_device=self._rc_out_dev,
+                        duration_s=4.0,
+                    )
+                    return rc.analyze_sweep_full(rec, inv, mic_cal=self._rc_mic_cal)
+                finally:
+                    for eid, prev in saved_en:
+                        try:
+                            self.device.write_param_u16(eid, 0, prev)
+                        except Exception:
+                            pass
 
-            curve = await asyncio.to_thread(_run)
-            if channel == "L":
-                self._rc_meas_l = curve
+            meas = await asyncio.to_thread(_run)
+            if verify_after:
+                if channel == "L":
+                    self._rc_after_l = meas
+                else:
+                    self._rc_after_r = meas
             else:
-                self._rc_meas_r = curve
-            mn, mx = float(curve.min()), float(curve.max())
-            self._rc_status_text = (
-                f"Pomiar kanału {channel} zakończony! Zakres odchyłek pokoju: {mn:+.1f} dB .. {mx:+.1f} dB. "
-                + ("Możesz teraz kliknąć '3. Kalibruj i wgraj do DSP'." if (self._rc_meas_l is not None and self._rc_meas_r is not None) else "Zmierz teraz drugi kanał.")
-            )
+                if channel == "L":
+                    self._rc_before_l_list.append(meas)
+                else:
+                    self._rc_before_r_list.append(meas)
+
+            mn, mx = float(meas.curve_db.min()), float(meas.curve_db.max())
+            self._rc_status_text = f"Zakończono pomiar {channel} ({mode_lbl}): odchyłki {mn:+.1f} .. {mx:+.1f} dB, czas impulsu {meas.peak_time_ms:.2f} ms."
             self._render_active_tab()
             self._toast(f"Zmierzono kanał {channel}!")
             self.page.update()
@@ -1128,19 +1299,39 @@ class Bp1048FletApp:
             self._toast(f"Błąd pomiaru: {exc}", T.ACCENT_RED)
             self.page.update()
 
-    async def _async_calibrate_and_apply(self) -> None:
-        if self._rc_meas_l is None or self._rc_meas_r is None:
-            return
-        self._rc_status_text = "Wyliczanie optymalnej korekcji Main(10) + Left(10) + Right(10)..."
+    async def _async_calibrate_and_apply(self, refine: bool = False) -> None:
+        if refine:
+            if not (self._rc_after_l and self._rc_after_r and self._rc_last_corr_l is not None):
+                return
+            src_l, src_r = self._rc_after_l, self._rc_after_r
+            prior_l, prior_r = self._rc_last_corr_l, self._rc_last_corr_r
+        else:
+            if not (self._rc_before_l_list and self._rc_before_r_list):
+                return
+            src_l = rc.average_measurements(self._rc_before_l_list)
+            src_r = rc.average_measurements(self._rc_before_r_list)
+            prior_l, prior_r = None, None
+
+        self._rc_status_text = "Wyliczanie optymalnej korekcji Main(10) + Left(10) + Right(10) + balans stereofonii L/R..."
         self._render_active_tab()
         self.page.update()
         try:
             cal = await asyncio.to_thread(
                 rc.calibrate_from_measurements,
-                self._rc_meas_l,
-                self._rc_meas_r,
+                src_l,
+                src_r,
                 self._rc_target_mode,
+                40.0,
+                16000.0,
+                8.0,
+                prior_l,
+                prior_r,
             )
+            import numpy as np
+            self._rc_last_corr_l = np.array(cal.target_corr_l, dtype=np.float64)
+            self._rc_last_corr_r = np.array(cal.target_corr_r, dtype=np.float64)
+            self._rc_iteration = (self._rc_iteration + 1) if refine else 1
+
             res = cal.opt_result
             if self.full_state:
                 eqs = self._effects_by_type(proto.TYPE_EQ)
@@ -1164,11 +1355,12 @@ class Bp1048FletApp:
 
             self.eq_draft = None
             self._rc_status_text = (
-                f"Skalibrowano i wgrano do DSP! Dokładność: L RMSE={res.rmse_l_db:.2f} dB, R RMSE={res.rmse_r_db:.2f} dB | "
-                f"Pre Gain={res.recommended_pre_gain_db:+.2f} dB, Post Gain={min(12.0, max(0.0, -res.recommended_pre_gain_db)):+.2f} dB."
+                f"Wgrano korekcję (iteracja {self._rc_iteration})! Dopasowanie filtrów: L RMSE={res.rmse_l_db:.2f} dB, R RMSE={res.rmse_r_db:.2f} dB | "
+                f"Balans L={res.left_eq.pre_gain_db:+.2f} dB / R={res.right_eq.pre_gain_db:+.2f} dB | "
+                f"Teraz kliknij 'Weryfikuj LEWY (po)' i 'Weryfikuj PRAWY (po)', aby sprawdzić efekt!"
             )
             self._render_active_tab()
-            self._toast("Room Correction wgrany do DSP (RAM)! Kliknij Zapisz Flash, aby zachować.")
+            self._toast(f"Wgrano Room EQ (iteracja {self._rc_iteration})! Zrób teraz pomiar weryfikacyjny PO.")
             self.page.update()
         except Exception as exc:
             self._rc_status_text = f"Błąd kalibracji: {exc}"
@@ -1195,12 +1387,13 @@ class Bp1048FletApp:
                 ("SPDIF OUT", "Wyjście optyczne (SPDIF OUT)", "Płytka SPDIF Output (wzmacniacz → zewnętrzny DAC)"),
                 ("NOT USED", "Wyłączone (NOT USED)", "Brak podłączonej płytki optycznej"),
             ]
+            mobile = self._is_mobile()
             tile_controls = []
             for opt_lbl, title, desc in tiles:
                 is_act = cur_lbl == opt_lbl
                 tile_controls.append(
                     ft.Container(
-                        expand=True,
+                        expand=not mobile,
                         padding=14,
                         bgcolor="#122B1E" if is_act else T.BG_ELEVATED,
                         border=ft.Border.all(2 if is_act else 1, T.ACCENT_GREEN if is_act else T.BORDER_SUBTLE),
@@ -1236,7 +1429,7 @@ class Bp1048FletApp:
                                 ],
                             ),
                             ft.Text("Po zmianie trybu SPDIF kliknij 'Zapisz Flash' i zrestartuj zasilanie wzmacniacza.", size=12, color=T.TEXT_SECONDARY),
-                            ft.Row(controls=tile_controls, wrap=self._is_mobile(), spacing=10),
+                            ft.Column(controls=tile_controls, spacing=8) if mobile else ft.Row(controls=tile_controls, spacing=10),
                         ],
                     )
                 )
@@ -1314,22 +1507,47 @@ class Bp1048FletApp:
             self._toast(f"Błąd I/O: {exc}", T.ACCENT_RED)
 
     # -----------------------------------------------------------------------
-    # TAB 2: Delay, Effects & Backup
+    # TAB 3: Delay, Effects & Backup
     # -----------------------------------------------------------------------
     def _build_tab_fx(self) -> ft.Control:
         if not self.full_state:
             return ft.Text("Połącz się najpierw z urządzeniem.", color=T.TEXT_SECONDARY)
 
+        fx_descriptions = {
+            proto.TYPE_DELAY: "Opóźnienie czasowe kanału Mono (subwoofer). Pozwala zgrać fazowo subwoofer z kolumnami L/R (1 ms ≈ 34,3 cm).",
+            proto.TYPE_VIRTUAL_BASS: "Wirtualny bas (psychoakustyka) — generuje harmoniczne niskich tonów, dzięki czemu mniejsze kolumny sprawiają wrażenie głębszego basu.",
+            proto.TYPE_MV3D_PLUS: "Efekt przestrzenny 3D (MVSilicon 3D Plus) — sztucznie powiększa scenę dźwiękową. Do precyzyjnej stereofonii i pomiarów zalecane OFF.",
+            proto.TYPE_STEREO_WIDEN: "Poszerzenie bazy stereo (Stereo Widen) — zwiększa separację kanałów L/R kosztem ostrości centrum sceny. Do kalibracji zalecane OFF.",
+            proto.TYPE_EXCITER: "Harmoniczny Exciter — dodaje wyższe harmoniczne, rozjaśniając wokal i górę pasma (uwaga: zmienia naturalną barwę).",
+            proto.TYPE_DRC: "Kompresor dynamiki (DRC — Dynamic Range Control) — zmniejsza różnicę między cichymi a głośnymi dźwiękami i ogranicza szczyty (przydatny przy cichym słuchaniu w nocy).",
+        }
+
         cards: list[ft.Control] = []
         for eff in self._effects_by_type(proto.TYPE_DELAY, proto.TYPE_VIRTUAL_BASS, proto.TYPE_MV3D_PLUS, proto.TYPE_STEREO_WIDEN, proto.TYPE_EXCITER, proto.TYPE_DRC):
             st = eff["state"]
             eid = eff["effect_id"]
+            desc = fx_descriptions.get(eff["effect_type"], "Blok przetwarzania DSP układu BP1048.")
             chk = ft.Checkbox(
                 label=f"{eff['name']} ({eff['effect_id_hex']})",
+                label_style=ft.TextStyle(size=14, weight=ft.FontWeight.W_600),
                 value=bool(st.get("enabled", False)),
                 on_change=lambda e, ef=eff, e_id=eid: self.page.run_task(self._async_toggle_fx, ef, e_id, bool(e.control.value)),
             )
-            cards.append(T.card(content=chk, padding=12))
+            cards.append(
+                T.card(
+                    padding=12,
+                    content=ft.Column(
+                        spacing=4,
+                        controls=[
+                            chk,
+                            ft.Container(
+                                padding=ft.Padding.only(left=34),
+                                content=ft.Text(desc, size=12, color=T.TEXT_SECONDARY),
+                            ),
+                        ],
+                    ),
+                )
+            )
 
         return ft.Column(controls=cards, spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
 
@@ -1473,9 +1691,25 @@ class Bp1048FletApp:
         active_cnt = sum(1 for f in self.eq_draft["filters"] if f.get("enabled"))
         f_state = {"type": "PK", "freq_hz": 1000, "q": 1.414, "gain_db": -3.0}
 
-        dd_t = ft.Dropdown(value="PK", width=120, dense=True, options=[ft.DropdownOption(key=c, text=c) for c in FILTER_CODES], on_select=lambda e: f_state.__setitem__("type", str(e.control.value)))
+        dd_t = ft.Dropdown(
+            value="PK",
+            width=190,
+            dense=True,
+            options=[ft.DropdownOption(key=c, text=FILTER_LABELS[c]) for c in FILTER_CODES],
+            on_select=lambda e: f_state.__setitem__("type", str(e.control.value)),
+        )
+        lbl_oct_add = ft.Text(f"({_q_to_oct(1.414):.2f} oct)", size=12, color=T.TEXT_SECONDARY)
+
+        def _on_q_add(v: float | int) -> None:
+            f_state["q"] = float(v)
+            lbl_oct_add.value = f"({_q_to_oct(float(v)):.2f} oct)"
+            try:
+                lbl_oct_add.update()
+            except Exception:
+                pass
+
         pm_f, _ = _pm_control(1000, is_float=False, min_val=10, max_val=24000, step=1, suffix=" Hz", width=74, on_change=lambda v: f_state.__setitem__("freq_hz", int(v)))
-        pm_q, _ = _pm_control(1.414, is_float=True, min_val=0.05, max_val=30.0, step=0.001, decimals=3, width=74, on_change=lambda v: f_state.__setitem__("q", float(v)))
+        pm_q, _ = _pm_control(1.414, is_float=True, min_val=0.05, max_val=30.0, step=0.001, decimals=3, width=74, on_change=_on_q_add)
         pm_g, _ = _pm_control(-3.0, is_float=True, min_val=-24.0, max_val=24.0, step=0.01, decimals=2, suffix=" dB", width=74, on_change=lambda v: f_state.__setitem__("gain_db", float(v)))
 
         async def _apply(_e: Any) -> None:
@@ -1518,7 +1752,7 @@ class Bp1048FletApp:
                     ft.Text("Wszystkie 10 pasm zajęte — krzywa 11 filtrów zostanie przeliczona do 10 pasm." if active_cnt >= 10 else f"Aktywnych pasm: {active_cnt}/10", size=12, color=T.ACCENT_AMBER if active_cnt >= 10 else T.TEXT_SECONDARY),
                     ft.Row(controls=[ft.Text("Typ:", width=90), dd_t]),
                     ft.Row(controls=[ft.Text("Częstotliwość:", width=90), pm_f]),
-                    ft.Row(controls=[ft.Text("Q:", width=90), pm_q]),
+                    ft.Row(controls=[ft.Text("Q / Oktawy:", width=90), pm_q, lbl_oct_add], spacing=6),
                     ft.Row(controls=[ft.Text("Gain:", width=90), pm_g]),
                 ],
             ),
