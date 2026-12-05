@@ -1,0 +1,42 @@
+name: Build Android APK (Flet)
+
+on:
+  push:
+    branches: [flet-migration]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Install Flet CLI
+        run: |
+          python -m pip install --upgrade pip
+          pip install "flet>=1.0.0" "flet-cli>=1.0.0"
+
+      - name: Build Android APK
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
+        run: |
+          flet build apk --verbose
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bp1048-dsp-workbench-apk
+          path: build/apk/*.apk
+          if-no-files-found: error
