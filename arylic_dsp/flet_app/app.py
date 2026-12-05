@@ -15,6 +15,7 @@ from .. import apo
 from .. import optimizer as eq_opt
 from .. import presets as preset_mgr
 from .. import protocol as proto
+from .. import remote_mic as rmic
 from .. import room_correction as rc
 from ..hid_transport import ArylicDspDevice
 from . import theme as T
@@ -139,10 +140,14 @@ class Bp1048FletApp:
         self._rc_last_corr_r: Any = None
         self._rc_iteration: int = 0
         self._rc_mic_cal: tuple[Any, Any] | None = None
+        self._rc_mic_cal_name: str = ""
+        self._rc_method: str = "mmm"  # "mmm" (pink noise figure-8) or "sweep" (log sweep)
+        self._rc_use_remote_mic: bool = False
+        self.remote_mic = rmic.RemoteMicServer(port=8766)
         self._rc_in_dev: int | None = None
         self._rc_out_dev: int | None = None
         self._rc_target_mode: str = "flat"
-        self._rc_status_text: str = "Postaw mikrofon w miejscu odsłuchu (wysokość uszu). Pomiar 'Przed' automatycznie wyłączy EQ na czas sweepa."
+        self._rc_status_text: str = "Wybierz metodę (MMM 'ósemki' lub Sweep), ustaw mikrofon w miejscu odsłuchu i zmierz kanał Lewy oraz Prawy."
 
         self._setup_page()
         self._build_shell()
@@ -984,7 +989,7 @@ class Bp1048FletApp:
         self.page.show_dialog(dlg)
 
     # -----------------------------------------------------------------------
-    # TAB 1: Room Correction (Multi-point Measurement + Before/After Verification + Refinement)
+    # TAB 1: Room Correction (MMM "ósemki" + Sweep + Wireless iPhone 16 Mic + 30-band Car EQ)
     # -----------------------------------------------------------------------
     def _build_tab_room_correction(self) -> ft.Control:
         devs = rc.list_audio_devices()
@@ -1001,18 +1006,19 @@ class Bp1048FletApp:
         mobile = self._is_mobile()
         dd_w = max(260, int((self.page.width or 380) - 56)) if mobile else None
         dd_in = ft.Dropdown(
-            label="Wejście audio (mikrofon / interfejs)",
+            label="Wejście audio (lokalny mikrofon / interfejs)",
             value=str(self._rc_in_dev) if self._rc_in_dev is not None else None,
             dense=True,
             expand=not mobile,
             width=dd_w,
+            disabled=self._rc_use_remote_mic,
             bgcolor=T.BG_ELEVATED,
             border_color=T.BORDER_SUBTLE,
             options=[ft.DropdownOption(key=str(d["id"]), text=d["name"]) for d in inputs],
             on_select=lambda e: setattr(self, "_rc_in_dev", int(e.control.value)),
         )
         dd_out = ft.Dropdown(
-            label="Wyjście audio (Arylic USB Audio)",
+            label="Wyjście audio (Arylic USB / Bluetooth / AUX)",
             value=str(self._rc_out_dev) if self._rc_out_dev is not None else None,
             dense=True,
             expand=not mobile,
@@ -1027,11 +1033,25 @@ class Bp1048FletApp:
             if mobile
             else ft.Row(controls=[dd_in, dd_out], spacing=8)
         )
+
+        dd_method = ft.Dropdown(
+            label="Metoda pomiaru",
+            value=self._rc_method,
+            dense=True,
+            width=295 if not mobile else dd_w,
+            bgcolor=T.BG_ELEVATED,
+            border_color=T.BORDER_SUBTLE,
+            options=[
+                ft.DropdownOption(key="mmm", text="Kręcenie ósemek — MMM (różowy szum 12 s)"),
+                ft.DropdownOption(key="sweep", text="Klasyczny Sweep (4 s + odległość L/R)"),
+            ],
+            on_select=lambda e: self._set_rc_method(str(e.control.value)),
+        )
         dd_target = ft.Dropdown(
             label="Krzywa docelowa",
             value=self._rc_target_mode,
             dense=True,
-            width=240,
+            width=245 if not mobile else dd_w,
             bgcolor=T.BG_ELEVATED,
             border_color=T.BORDER_SUBTLE,
             options=[
@@ -1042,13 +1062,62 @@ class Bp1048FletApp:
             on_select=lambda e: setattr(self, "_rc_target_mode", str(e.control.value)),
         )
 
+        chk_iphone = ft.Switch(
+            label="Bezprzewodowy mikrofon iPhone 16 (Wi-Fi / Safari)",
+            value=self._rc_use_remote_mic,
+            on_change=lambda e: self._toggle_remote_mic(bool(e.control.value)),
+        )
+
+        remote_banner: list[ft.Control] = []
+        if self._rc_use_remote_mic:
+            conn_ok = self.remote_mic.client_connected
+            url_str = self.remote_mic.url
+            remote_banner.append(
+                ft.Container(
+                    bgcolor="#102B1C" if conn_ok else "#251E10",
+                    border=ft.Border.all(1, T.ACCENT_GREEN if conn_ok else T.ACCENT_AMBER),
+                    border_radius=10,
+                    padding=10,
+                    content=ft.Column(
+                        spacing=4,
+                        controls=[
+                            ft.Row(
+                                wrap=True,
+                                spacing=8,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[
+                                    ft.Text(
+                                        f"iPhone 16: {'POŁĄCZONO ✓' if conn_ok else 'Oczekiwanie na Safari...'}",
+                                        size=13,
+                                        weight=ft.FontWeight.W_700,
+                                        color=T.ACCENT_GREEN if conn_ok else T.ACCENT_AMBER,
+                                    ),
+                                    ft.Text(url_str, size=13, weight=ft.FontWeight.W_600, selectable=True, color=T.ACCENT_BLUE),
+                                    ft.OutlinedButton(
+                                        "Sprawdź połączenie",
+                                        on_click=lambda _: (self._render_active_tab(), self.page.update()),
+                                    ),
+                                ],
+                            ),
+                            ft.Text(
+                                "Otwórz ten adres w Safari na iPhonie 16 (w tej samej sieci Wi-Fi lub na hotspocie z telefonu). "
+                                "Przy pierwszym wejściu kliknij 'Pokaż szczegóły → przejdź do tej witryny', a potem 'Połącz mikrofon iPhone 16'.",
+                                size=11,
+                                color=T.TEXT_SECONDARY,
+                            ),
+                        ],
+                    ),
+                )
+            )
+
         before_l = rc.average_measurements(self._rc_before_l_list) if self._rc_before_l_list else None
         before_r = rc.average_measurements(self._rc_before_r_list) if self._rc_before_r_list else None
         cal_ok = self._rc_mic_cal is not None
+        cal_lbl = f"Kalibracja mikr. ({self._rc_mic_cal_name or 'własna'}) ✓" if cal_ok else "Kalibracja mikr. (.cal / iPhone 16)"
 
         # Before vs After comparison chart
         chart_w = max(320.0, min(880.0, float(self.page.width or 1200) - 64.0))
-        room_chart = RoomMeasurementChart(width=chart_w, height=230 if self._is_mobile() else 260)
+        room_chart = RoomMeasurementChart(width=chart_w, height=230 if mobile else 260)
         room_chart.render(
             eq_opt.DEFAULT_FREQS,
             before_l=before_l.curve_db if before_l else None,
@@ -1062,7 +1131,9 @@ class Bp1048FletApp:
         if before_l and before_r:
             m_before = rc.compute_room_metrics(before_l, before_r, self._rc_target_mode)
             dist = m_before["dist_diff_cm"]
-            if abs(dist) < 1.5:
+            if math.isnan(dist):
+                dist_hint = "Odległość L/R: tryb MMM nie mierzy czasu (przełącz na Sweep, jeśli chcesz sprawdzić cm/ms)"
+            elif abs(dist) < 1.5:
                 dist_hint = f"Odległość L/R: idealnie równa ({dist:+.1f} cm)"
             elif dist > 0:
                 dist_hint = f"Prawa kolumna jest bliżej o ~{abs(dist):.1f} cm ({abs(m_before['time_diff_ms']):.2f} ms) — odsuń lekko prawą dla idealnej fazy"
@@ -1085,7 +1156,7 @@ class Bp1048FletApp:
             else:
                 metrics_controls.append(
                     ft.Text(
-                        f"Pomiar PRZED korekcją (L: {len(self._rc_before_l_list)} pkt, R: {len(self._rc_before_r_list)} pkt):\n"
+                        f"Pomiar PRZED korekcją (L: {len(self._rc_before_l_list)} pom., R: {len(self._rc_before_r_list)} pom.):\n"
                         f"• Odchyłka od celu (RMSE):  Lewy {m_before['rmse_l_db']} dB (max {m_before['max_dev_l_db']} dB)  |  Prawy {m_before['rmse_r_db']} dB (max {m_before['max_dev_r_db']} dB)\n"
                         f"• Zgodność stereofonii (L–R):  {m_before['stereo_match_rmse_db']} dB  |  Balans L vs R: {m_before['level_balance_lr_db']:+.2f} dB\n"
                         f"• {dist_hint}",
@@ -1095,33 +1166,44 @@ class Bp1048FletApp:
                 )
 
         self.lbl_rc_status = ft.Text(self._rc_status_text, size=12, color=T.TEXT_SECONDARY)
+        step1_hint = (
+            "Krok 1 — Pomiar PRZED (MMM: podczas 12 s szumu powoli zataczaj mikrofonem ósemki wokół głowy):"
+            if self._rc_method == "mmm"
+            else "Krok 1 — Pomiar PRZED (Sweep 4 s: możesz kliknąć 2–3 razy wokół głowy, aby uśrednić):"
+        )
+        step2_hint = (
+            "Krok 2 — Weryfikacja PO korekcji (również przez kręcenie ósemek MMM!) i dostrojenie:"
+            if self._rc_method == "mmm"
+            else "Krok 2 — Weryfikacja PO korekcji (z aktywnym EQ) i iteracyjne dostrojenie:"
+        )
+        cal_btn_txt = "Kalibruj i wgraj do Arylica" if self.full_state else "Oblicz korekcję (tryb Samochód / offline)"
 
         controls: list[ft.Control] = [
             T.card(
                 content=ft.Column(
                     spacing=10,
                     controls=[
-                        ft.Text("Pomiar pokoju, kalibracja i weryfikacja (Room EQ)", size=16, weight=ft.FontWeight.W_700),
+                        ft.Text("Pomiar pokoju / auta, kalibracja i weryfikacja (Room EQ)", size=16, weight=ft.FontWeight.W_700),
                         *(
                             [ft.Text(f"⚠ {err_msg}", color=T.ACCENT_AMBER, size=12)]
                             if err_msg
                             else []
                         ),
+                        chk_iphone,
+                        *remote_banner,
                         audio_dev_picker,
                         ft.Row(
                             wrap=True,
                             spacing=8,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                             controls=[
+                                dd_method,
                                 dd_target,
-                                ft.OutlinedButton(
-                                    "Kalibracja mikr. (.cal)" + (" ✓" if cal_ok else ""),
-                                    on_click=lambda _: self._open_mic_cal_dialog(),
-                                ),
+                                ft.OutlinedButton(cal_lbl, on_click=lambda _: self._open_mic_cal_dialog()),
                                 ft.OutlinedButton("Wyczyść pomiary", on_click=lambda _: self._clear_rc_measurements()),
                             ],
                         ),
-                        ft.Text("Krok 1 — Pomiar PRZED korekcją (w miejscu odsłuchu, możesz zmierzyć 2–3 punkty wokół głowy):", size=12, color=T.TEXT_SECONDARY),
+                        ft.Text(step1_hint, size=12, color=T.TEXT_SECONDARY),
                         ft.Row(
                             wrap=True,
                             spacing=8,
@@ -1139,15 +1221,20 @@ class Bp1048FletApp:
                                     on_click=lambda _: self.page.run_task(self._async_measure_channel, "R", False),
                                 ),
                                 ft.Button(
-                                    "Kalibruj i wgraj (Main+L+R + balans)",
+                                    cal_btn_txt,
                                     bgcolor=T.ACCENT_GREEN,
                                     color="#09120B",
                                     disabled=not (before_l and before_r),
                                     on_click=lambda _: self.page.run_task(self._async_calibrate_and_apply, False),
                                 ),
+                                ft.OutlinedButton(
+                                    "Tabela EQ 30 pasm (Samochód)",
+                                    disabled=not (before_l and before_r),
+                                    on_click=lambda _: self._open_car_30band_eq_dialog(),
+                                ),
                             ],
                         ),
-                        ft.Text("Krok 2 — Weryfikacja PO korekcji (z aktywnym EQ) i iteracyjne dostrojenie:", size=12, color=T.TEXT_SECONDARY),
+                        ft.Text(step2_hint, size=12, color=T.TEXT_SECONDARY),
                         ft.Row(
                             wrap=True,
                             spacing=8,
@@ -1196,6 +1283,29 @@ class Bp1048FletApp:
         ]
         return ft.Column(controls=controls, spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
 
+    def _set_rc_method(self, method: str) -> None:
+        self._rc_method = method
+        self._render_active_tab()
+        self.page.update()
+
+    def _toggle_remote_mic(self, enabled: bool) -> None:
+        self._rc_use_remote_mic = enabled
+        if enabled:
+            try:
+                url = self.remote_mic.start()
+                if self._rc_mic_cal is None:
+                    first_name, first_txt = next(iter(rc.BUILTIN_MIC_CAL_TEXTS.items()))
+                    self._rc_mic_cal = rc.parse_mic_cal_text(first_txt)
+                    self._rc_mic_cal_name = "iPhone 16"
+                self._toast(f"Serwer mikrofonu uruchomiony: {url} (wczytano profil iPhone 16)")
+            except Exception as exc:
+                self._rc_use_remote_mic = False
+                self._toast(f"Błąd serwera mikrofonu: {exc}", T.ACCENT_RED)
+        else:
+            self.remote_mic.stop()
+        self._render_active_tab()
+        self.page.update()
+
     def _clear_rc_measurements(self) -> None:
         self._rc_before_l_list.clear()
         self._rc_before_r_list.clear()
@@ -1218,10 +1328,21 @@ class Bp1048FletApp:
             text_size=11,
         )
 
+        def _load_iphone16(_e: Any) -> None:
+            _, txt = next(iter(rc.BUILTIN_MIC_CAL_TEXTS.items()))
+            tf.value = txt
+            self._rc_mic_cal = rc.parse_mic_cal_text(txt)
+            self._rc_mic_cal_name = "iPhone 16"
+            self.page.pop_dialog()
+            self._render_active_tab()
+            self._toast("Wczytano profil kalibracyjny mikrofonu iPhone 16!")
+            self.page.update()
+
         def _save(_e: Any) -> None:
             txt = (tf.value or "").strip()
             if not txt:
                 self._rc_mic_cal = None
+                self._rc_mic_cal_name = ""
                 self.page.pop_dialog()
                 self._render_active_tab()
                 self._toast("Usunięto plik kalibracyjny mikrofonu.")
@@ -1229,6 +1350,7 @@ class Bp1048FletApp:
                 return
             try:
                 self._rc_mic_cal = rc.parse_mic_cal_text(txt)
+                self._rc_mic_cal_name = "własny .cal"
                 self.page.pop_dialog()
                 self._render_active_tab()
                 self._toast(f"Wczytano kalibrację mikrofonu ({len(self._rc_mic_cal[0])} punktów).")
@@ -1237,8 +1359,20 @@ class Bp1048FletApp:
                 self._toast(str(exc), T.ACCENT_RED)
 
         dlg = ft.AlertDialog(
-            title=ft.Text("Plik kalibracyjny mikrofonu (.cal / .txt)"),
-            content=tf,
+            title=ft.Text("Kalibracja mikrofonu (.cal / iPhone 16)"),
+            content=ft.Column(
+                tight=True,
+                spacing=8,
+                controls=[
+                    ft.Button(
+                        "Wczytaj gotowy profil: iPhone 16 / 16 Pro",
+                        bgcolor=T.ACCENT_GREEN,
+                        color="#09120B",
+                        on_click=_load_iphone16,
+                    ),
+                    tf,
+                ],
+            ),
             actions=[
                 ft.TextButton("Wyczyść", on_click=lambda _: (setattr(tf, "value", ""), _save(None))),
                 ft.TextButton("Anuluj", on_click=lambda _: self.page.pop_dialog()),
@@ -1247,9 +1381,59 @@ class Bp1048FletApp:
         )
         self.page.show_dialog(dlg)
 
+    def _open_car_30band_eq_dialog(self) -> None:
+        if not (self._rc_before_l_list and self._rc_before_r_list):
+            return
+        if self._rc_last_corr_l is not None and self._rc_last_corr_r is not None:
+            corr_l = self._rc_last_corr_l
+            corr_r = self._rc_last_corr_r
+        else:
+            bl = rc.average_measurements(self._rc_before_l_list)
+            br = rc.average_measurements(self._rc_before_r_list)
+            corr_l = rc.compute_correction_target(bl.curve_db, target_mode=self._rc_target_mode)
+            corr_r = rc.compute_correction_target(br.curve_db, target_mode=self._rc_target_mode)
+
+        rows = rc.compute_30band_graphic_eq(corr_l, corr_r)
+        lines = ["Częst. (Hz)   |  Średnia (Stereo)  |  Lewy    |  Prawy", "-" * 56]
+        for r in rows:
+            f_txt = f"{int(r['freq_hz'])} Hz" if r["freq_hz"] >= 100 else f"{r['freq_hz']:g} Hz"
+            lines.append(f"{f_txt:<13} |  {r['avg_db']:+6.1f} dB         | {r['left_db']:+6.1f} dB | {r['right_db']:+6.1f} dB")
+        table_txt = "\n".join(lines)
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Tabela EQ 30 pasm (1/3 oktawy — Radio samochodowe)"),
+            content=ft.Container(
+                width=500,
+                height=420,
+                content=ft.Column(
+                    spacing=8,
+                    scroll=ft.ScrollMode.AUTO,
+                    controls=[
+                        ft.Text(
+                            "Przepisz kolumnę 'Średnia (Stereo)' (lub osobno Lewy/Prawy, jeśli radio wspiera) na 30-pasmowy korektor, "
+                            "a następnie zrób 'Weryfikuj LEWY/PRAWY (po)' metodą ósemek (MMM)!",
+                            size=12,
+                            color=T.TEXT_SECONDARY,
+                        ),
+                        ft.Text(table_txt, font_family="Consolas, monospace", size=12, selectable=True),
+                    ],
+                ),
+            ),
+            actions=[ft.Button("Zamknij", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.pop_dialog())],
+        )
+        self.page.show_dialog(dlg)
+
     async def _async_measure_channel(self, channel: str, verify_after: bool = False) -> None:
-        mode_lbl = "WERYFIKACJA PO korekcji" if verify_after else "PRZED korekcją (EQ tymczasowo wyłączony)"
-        self._rc_status_text = f"Trwa pomiar kanału {channel} [{mode_lbl}] — sweep 4 s... Zachowaj ciszę."
+        is_mmm = self._rc_method == "mmm"
+        mode_lbl = "WERYFIKACJA PO" if verify_after else "PRZED korekcją"
+        src_lbl = "iPhone 16 (Wi-Fi)" if self._rc_use_remote_mic else "lokalny mikrofon"
+        if is_mmm:
+            self._rc_status_text = (
+                f"Trwa pomiar MMM {channel} [{mode_lbl} • {src_lbl}] — 12 s różowego szumu. "
+                f"Zataczaj powolne ÓSEMKI mikrofonem wokół głowy!"
+            )
+        else:
+            self._rc_status_text = f"Trwa pomiar Sweep {channel} [{mode_lbl} • {src_lbl}] — 4 s... Zachowaj ciszę."
         self._render_active_tab()
         self.page.update()
         try:
@@ -1262,13 +1446,40 @@ class Bp1048FletApp:
                             saved_en.append((e["effect_id"], 1))
                             self.device.write_param_u16(e["effect_id"], 0, 0)
                 try:
-                    rec, inv = rc.play_and_record_sweep(
-                        channel=channel,
-                        input_device=self._rc_in_dev,
-                        output_device=self._rc_out_dev,
-                        duration_s=4.0,
-                    )
-                    return rc.analyze_sweep_full(rec, inv, mic_cal=self._rc_mic_cal)
+                    if is_mmm:
+                        if self._rc_use_remote_mic:
+                            pink = rc.generate_pink_noise(duration_s=12.0)
+                            stereo = rc.build_stereo_signal(pink, channel=channel, tail_s=0.25)
+                            rec = self.remote_mic.record_with_playback(
+                                duration_s=12.2,
+                                label=f"MMM {channel} ({mode_lbl})",
+                                playback_fn=lambda: rc.play_only_stereo(stereo, output_device=self._rc_out_dev),
+                            )
+                        else:
+                            rec = rc.play_and_record_mmm(
+                                channel=channel,
+                                input_device=self._rc_in_dev,
+                                output_device=self._rc_out_dev,
+                                duration_s=12.0,
+                            )
+                        return rc.analyze_pink_noise_mmm(rec, mic_cal=self._rc_mic_cal)
+                    else:
+                        if self._rc_use_remote_mic:
+                            sweep, inv = rc.generate_log_sweep(duration_s=4.0)
+                            stereo = rc.build_stereo_signal(sweep, channel=channel, tail_s=0.45)
+                            rec = self.remote_mic.record_with_playback(
+                                duration_s=4.5,
+                                label=f"Sweep {channel} ({mode_lbl})",
+                                playback_fn=lambda: rc.play_only_stereo(stereo, output_device=self._rc_out_dev),
+                            )
+                        else:
+                            rec, inv = rc.play_and_record_sweep(
+                                channel=channel,
+                                input_device=self._rc_in_dev,
+                                output_device=self._rc_out_dev,
+                                duration_s=4.0,
+                            )
+                        return rc.analyze_sweep_full(rec, inv, mic_cal=self._rc_mic_cal)
                 finally:
                     for eid, prev in saved_en:
                         try:
@@ -1289,7 +1500,8 @@ class Bp1048FletApp:
                     self._rc_before_r_list.append(meas)
 
             mn, mx = float(meas.curve_db.min()), float(meas.curve_db.max())
-            self._rc_status_text = f"Zakończono pomiar {channel} ({mode_lbl}): odchyłki {mn:+.1f} .. {mx:+.1f} dB, czas impulsu {meas.peak_time_ms:.2f} ms."
+            t_info = "" if math.isnan(meas.peak_time_ms) else f", impuls {meas.peak_time_ms:.2f} ms"
+            self._rc_status_text = f"Zakończono pomiar {channel} ({mode_lbl}): odchyłki {mn:+.1f} .. {mx:+.1f} dB{t_info}."
             self._render_active_tab()
             self._toast(f"Zmierzono kanał {channel}!")
             self.page.update()
@@ -1312,7 +1524,7 @@ class Bp1048FletApp:
             src_r = rc.average_measurements(self._rc_before_r_list)
             prior_l, prior_r = None, None
 
-        self._rc_status_text = "Wyliczanie optymalnej korekcji Main(10) + Left(10) + Right(10) + balans stereofonii L/R..."
+        self._rc_status_text = "Wyliczanie optymalnej korekcji (Main+L+R + tabela 30 pasm + balans stereofonii)..."
         self._render_active_tab()
         self.page.update()
         try:
@@ -1333,7 +1545,7 @@ class Bp1048FletApp:
             self._rc_iteration = (self._rc_iteration + 1) if refine else 1
 
             res = cal.opt_result
-            if self.full_state:
+            if self.full_state and self.device.connected:
                 eqs = self._effects_by_type(proto.TYPE_EQ)
                 gains = self._effects_by_type(proto.TYPE_GAIN)
                 m_eff = next((e for e in eqs if "main" in e["name"].lower()), None)
@@ -1353,14 +1565,21 @@ class Bp1048FletApp:
                     comp = min(12.0, max(0.0, -res.recommended_pre_gain_db))
                     post_g["state"] = await asyncio.to_thread(self.device.write_gain, post_g["effect_id"], comp >= 0.05, False, comp)
 
+                self._rc_status_text = (
+                    f"Wgrano korekcję do Arylica (iteracja {self._rc_iteration})! L RMSE={res.rmse_l_db:.2f} dB, R RMSE={res.rmse_r_db:.2f} dB | "
+                    f"Balans L={res.left_eq.pre_gain_db:+.2f} dB / R={res.right_eq.pre_gain_db:+.2f} dB | "
+                    f"Kliknij 'Weryfikuj LEWY/PRAWY (po)', aby sprawdzić efekt!"
+                )
+                self._toast(f"Wgrano Room EQ (iteracja {self._rc_iteration})! Zrób pomiar weryfikacyjny PO.")
+            else:
+                self._rc_status_text = (
+                    f"Wyliczono korekcję offline / Samochód (iteracja {self._rc_iteration})! "
+                    f"Kliknij 'Tabela EQ 30 pasm (Samochód)', ustaw suwaki w radiu i zrób 'Weryfikuj LEWY/PRAWY (po)'!"
+                )
+                self._toast("Wyliczono korekcję! Otwórz 'Tabela EQ 30 pasm (Samochód)'.")
+
             self.eq_draft = None
-            self._rc_status_text = (
-                f"Wgrano korekcję (iteracja {self._rc_iteration})! Dopasowanie filtrów: L RMSE={res.rmse_l_db:.2f} dB, R RMSE={res.rmse_r_db:.2f} dB | "
-                f"Balans L={res.left_eq.pre_gain_db:+.2f} dB / R={res.right_eq.pre_gain_db:+.2f} dB | "
-                f"Teraz kliknij 'Weryfikuj LEWY (po)' i 'Weryfikuj PRAWY (po)', aby sprawdzić efekt!"
-            )
             self._render_active_tab()
-            self._toast(f"Wgrano Room EQ (iteracja {self._rc_iteration})! Zrób teraz pomiar weryfikacyjny PO.")
             self.page.update()
         except Exception as exc:
             self._rc_status_text = f"Błąd kalibracji: {exc}"

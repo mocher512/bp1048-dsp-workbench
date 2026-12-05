@@ -16,6 +16,56 @@ SAMPLE_RATE = 48000
 SWEEP_F1 = 20.0
 SWEEP_F2 = 20000.0
 
+ISO_30_BANDS_HZ = [
+    25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0,
+    250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0, 2000.0,
+    2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 20000.0,
+]
+
+# Built-in microphone sensitivity calibration profiles (REW sign convention: negative = mic roll-off)
+BUILTIN_MIC_CAL_TEXTS: dict[str, str] = {
+    "iPhone 16 / 16 Pro (wbudowany, HouseCurve)": (
+        "* iPhone 16 / 16 Pro internal bottom mic compensation (REW convention)\n"
+        "20 -6.0\n"
+        "30 -6.0\n"
+        "40 -3.5\n"
+        "50 -1.5\n"
+        "60 0.0\n"
+        "1000 0.0\n"
+        "10000 0.0\n"
+        "16000 0.0\n"
+        "18000 -3.0\n"
+        "20000 -6.0\n"
+    ),
+}
+
+
+def generate_pink_noise(
+    duration_s: float = 12.0,
+    fs: int = SAMPLE_RATE,
+    amplitude: float = 0.25,
+    seed: int = 42,
+) -> np.ndarray:
+    """Generate spectrally exact 1/f pink noise (20 Hz - 20 kHz) for Moving Microphone Method (MMM)."""
+    n = int(round(duration_s * fs))
+    rng = np.random.default_rng(seed)
+    white = rng.standard_normal(n)
+    spec = np.fft.rfft(white)
+    freqs = np.fft.rfftfreq(n, 1.0 / fs)
+    scale = np.zeros_like(freqs)
+    mask = (freqs >= 18.0) & (freqs <= 21500.0)
+    scale[mask] = 1.0 / np.sqrt(freqs[mask])
+    pink = np.fft.irfft(spec * scale, n)
+    rms = float(np.sqrt(np.mean(pink ** 2))) + 1e-12
+    pink = (pink / rms) * (amplitude * 0.35)
+    pink = np.clip(pink, -0.95, 0.95)
+    fade_n = min(int(0.05 * fs), n // 10)
+    if fade_n > 0:
+        win = 0.5 * (1.0 - np.cos(np.pi * np.arange(fade_n) / fade_n))
+        pink[:fade_n] *= win
+        pink[-fade_n:] *= win[::-1]
+    return pink.astype(np.float32)
+
 
 def generate_log_sweep(
     duration_s: float = 4.0,
@@ -161,11 +211,84 @@ def analyze_sweep_recording(
     return analyze_sweep_full(recorded, inv_filter, fs=fs, mic_cal=mic_cal, eval_freqs=eval_freqs).curve_db
 
 
+def analyze_pink_noise_mmm(
+    recorded: np.ndarray,
+    fs: int = SAMPLE_RATE,
+    mic_cal: tuple[np.ndarray, np.ndarray] | None = None,
+    eval_freqs: np.ndarray = eq_opt.DEFAULT_FREQS,
+    n_fft: int = 8192,
+) -> SweepMeasurement:
+    """Analyze Moving Microphone Method (MMM) pink noise recording via Welch spatial FFT averaging."""
+    rec = np.asarray(recorded, dtype=np.float64).ravel()
+    trim = min(int(0.45 * fs), len(rec) // 8)
+    if len(rec) > 2 * trim + n_fft:
+        rec = rec[trim : len(rec) - trim]
+
+    hop = n_fft // 2
+    win = np.hanning(n_fft)
+    win_pow = float(np.sum(win ** 2))
+    acc = np.zeros(n_fft // 2 + 1, dtype=np.float64)
+    count = 0
+    for start in range(0, max(1, len(rec) - n_fft + 1), hop):
+        seg = rec[start : start + n_fft]
+        if len(seg) < n_fft:
+            seg = np.pad(seg, (0, n_fft - len(seg)))
+        sp = np.fft.rfft(seg * win)
+        acc += (sp.real * sp.real + sp.imag * sp.imag) / win_pow
+        count += 1
+    psd = acc / max(1, count)
+    spec_freqs = np.fft.rfftfreq(n_fft, 1.0 / fs)
+
+    # Pink noise has power proportional to 1/f; multiply by f/1000 to recover flat transfer function
+    psd_flat = psd * np.maximum(spec_freqs, 1.0) / 1000.0
+    mag_db = 10.0 * np.log10(np.maximum(1e-18, psd_flat))
+
+    smoothed = smooth_log_fractional_octave(spec_freqs, mag_db, eval_freqs, fraction=6.0)
+    if mic_cal is not None:
+        cal_f, cal_db = mic_cal
+        cal_interp = np.interp(np.log10(eval_freqs), np.log10(cal_f), cal_db)
+        smoothed = smoothed - cal_interp
+
+    mid_mask = (eval_freqs >= 400.0) & (eval_freqs <= 2000.0)
+    ref_level = float(np.median(smoothed[mid_mask])) if np.any(mid_mask) else float(np.median(smoothed))
+    return SweepMeasurement(
+        curve_db=smoothed - ref_level,
+        raw_level_db=ref_level,
+        peak_time_ms=float("nan"),
+    )
+
+
+def compute_30band_graphic_eq(
+    corr_l: np.ndarray,
+    corr_r: np.ndarray,
+    freqs: np.ndarray = eq_opt.DEFAULT_FREQS,
+    max_db: float = 12.0,
+) -> list[dict[str, float]]:
+    """Convert continuous L/R correction curves into a 30-band ISO 1/3-octave car head-unit EQ table."""
+    half = 2.0 ** (1.0 / 6.0)
+    rows: list[dict[str, float]] = []
+    for fc in ISO_30_BANDS_HZ:
+        mask = (freqs >= fc / half) & (freqs <= fc * half)
+        if np.any(mask):
+            vl = float(np.mean(corr_l[mask]))
+            vr = float(np.mean(corr_r[mask]))
+        else:
+            vl = float(np.interp(fc, freqs, corr_l))
+            vr = float(np.interp(fc, freqs, corr_r))
+        # Round to 0.5 dB steps typical for car 30-band graphic EQs
+        l_r = round(float(np.clip(vl, -max_db, max_db)) * 2.0) / 2.0
+        r_r = round(float(np.clip(vr, -max_db, max_db)) * 2.0) / 2.0
+        avg_r = round(float(np.clip(0.5 * (vl + vr), -max_db, max_db)) * 2.0) / 2.0
+        rows.append({"freq_hz": fc, "left_db": l_r, "right_db": r_r, "avg_db": avg_r})
+    return rows
+
+
 def average_measurements(items: list[SweepMeasurement]) -> SweepMeasurement:
     """Average multiple spatial measurements (e.g. around the listening position)."""
     avg_curve = np.mean([m.curve_db for m in items], axis=0)
     avg_level = float(np.mean([m.raw_level_db for m in items]))
-    avg_time = float(np.median([m.peak_time_ms for m in items]))
+    valid_times = [m.peak_time_ms for m in items if not math.isnan(m.peak_time_ms)]
+    avg_time = float(np.median(valid_times)) if valid_times else float("nan")
     return SweepMeasurement(curve_db=avg_curve, raw_level_db=avg_level, peak_time_ms=avg_time)
 
 
@@ -192,9 +315,10 @@ def compute_room_metrics(
     # Stereo L/R tonal matching error (lower = sharper center phantom image)
     lr_diff = meas_l.curve_db[mask] - meas_r.curve_db[mask]
     level_diff_db = meas_l.raw_level_db - meas_r.raw_level_db
-    time_diff_ms = meas_l.peak_time_ms - meas_r.peak_time_ms
+    has_time = not (math.isnan(meas_l.peak_time_ms) or math.isnan(meas_r.peak_time_ms))
+    time_diff_ms = (meas_l.peak_time_ms - meas_r.peak_time_ms) if has_time else float("nan")
     # Speed of sound ~ 34.3 cm/ms
-    dist_diff_cm = time_diff_ms * 34.3
+    dist_diff_cm = (time_diff_ms * 34.3) if has_time else float("nan")
 
     return {
         "rmse_l_db": round(float(np.sqrt(np.mean(err_l ** 2))), 2),
@@ -203,8 +327,8 @@ def compute_room_metrics(
         "max_dev_r_db": round(float(np.max(np.abs(err_r))), 2),
         "stereo_match_rmse_db": round(float(np.sqrt(np.mean(lr_diff ** 2))), 2),
         "level_balance_lr_db": round(float(level_diff_db), 2),
-        "time_diff_ms": round(float(time_diff_ms), 2),
-        "dist_diff_cm": round(float(dist_diff_cm), 1),
+        "time_diff_ms": round(float(time_diff_ms), 2) if has_time else float("nan"),
+        "dist_diff_cm": round(float(dist_diff_cm), 1) if has_time else float("nan"),
     }
 
 
@@ -261,6 +385,29 @@ def list_audio_devices() -> dict[str, list[dict[str, Any]]]:
     return {"inputs": inputs, "outputs": outputs}
 
 
+def build_stereo_signal(mono_sig: np.ndarray, channel: str = "L", tail_s: float = 0.45, fs: int = SAMPLE_RATE) -> np.ndarray:
+    """Route a mono test signal onto L, R, or LR stereo buffer with optional reverb tail."""
+    pad_n = int(tail_s * fs)
+    total_n = len(mono_sig) + pad_n
+    stereo_out = np.zeros((total_n, 2), dtype=np.float32)
+    ch_u = channel.upper()
+    if ch_u in ("L", "LEFT", "LR", "BOTH"):
+        stereo_out[: len(mono_sig), 0] = mono_sig
+    if ch_u in ("R", "RIGHT", "LR", "BOTH"):
+        stereo_out[: len(mono_sig), 1] = mono_sig
+    return stereo_out
+
+
+def play_only_stereo(stereo_out: np.ndarray, output_device: int | None = None, fs: int = SAMPLE_RATE) -> None:
+    """Play stereo test signal without local recording (used with wireless iPhone Safari mic)."""
+    if is_android():
+        _android_play_only(stereo_out, fs)
+        return
+    import sounddevice as sd
+
+    sd.play(stereo_out, samplerate=fs, device=output_device, blocking=True)
+
+
 def play_and_record_sweep(
     channel: str = "L",
     input_device: int | None = None,
@@ -270,15 +417,7 @@ def play_and_record_sweep(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Play log sweep on L, R, or LR and simultaneously record microphone audio."""
     sweep, inv_filter = generate_log_sweep(duration_s=duration_s, fs=fs)
-    pad_n = int(0.45 * fs)  # tail for room reverb
-    total_n = len(sweep) + pad_n
-
-    stereo_out = np.zeros((total_n, 2), dtype=np.float32)
-    ch_u = channel.upper()
-    if ch_u in ("L", "LEFT", "LR", "BOTH"):
-        stereo_out[: len(sweep), 0] = sweep
-    if ch_u in ("R", "RIGHT", "LR", "BOTH"):
-        stereo_out[: len(sweep), 1] = sweep
+    stereo_out = build_stereo_signal(sweep, channel=channel, tail_s=0.45, fs=fs)
 
     if is_android():
         recorded = _android_play_record(stereo_out, fs)
@@ -295,6 +434,70 @@ def play_and_record_sweep(
         blocking=True,
     )
     return rec[:, 0], inv_filter
+
+
+def play_and_record_mmm(
+    channel: str = "L",
+    input_device: int | None = None,
+    output_device: int | None = None,
+    duration_s: float = 12.0,
+    fs: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Play continuous pink noise for Moving Microphone Method (MMM) and record locally."""
+    pink = generate_pink_noise(duration_s=duration_s, fs=fs)
+    stereo_out = build_stereo_signal(pink, channel=channel, tail_s=0.25, fs=fs)
+
+    if is_android():
+        return _android_play_record(stereo_out, fs)
+
+    import sounddevice as sd
+
+    rec = sd.playrec(
+        stereo_out,
+        samplerate=fs,
+        channels=1,
+        dtype="float32",
+        device=(input_device, output_device),
+        blocking=True,
+    )
+    return rec[:, 0]
+
+
+def _android_play_only(stereo_out: np.ndarray, fs: int) -> None:
+    """Play stereo PCM on Android AudioTrack (for wireless iPhone mic mode)."""
+    from jnius import autoclass
+
+    AudioFormat = autoclass("android.media.AudioFormat")
+    AudioManager = autoclass("android.media.AudioManager")
+    AudioTrack = autoclass("android.media.AudioTrack")
+
+    pcm_out = np.clip(stereo_out * 32767.0, -32768, 32767).astype(np.int16).ravel()
+    out_bytes = pcm_out.tobytes()
+    min_play = int(
+        AudioTrack.getMinBufferSize(
+            fs, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
+        )
+    )
+    track = AudioTrack(
+        AudioManager.STREAM_MUSIC,
+        fs,
+        AudioFormat.CHANNEL_OUT_STEREO,
+        AudioFormat.ENCODING_PCM_16BIT,
+        max(min_play * 2, 16384),
+        AudioTrack.MODE_STREAM,
+    )
+    try:
+        track.play()
+        step = 8192
+        for pos in range(0, len(out_bytes), step):
+            seg = bytearray(out_bytes[pos : pos + step])
+            track.write(seg, 0, len(seg))
+    finally:
+        try:
+            track.stop()
+            track.release()
+        except Exception:
+            pass
 
 
 def _android_play_record(stereo_out: np.ndarray, fs: int) -> np.ndarray:
