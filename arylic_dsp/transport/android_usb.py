@@ -139,6 +139,7 @@ class AndroidUsbHidTransport(HidTransport):
         BuildVersion = autoclass("android.os.Build$VERSION")
 
         intent = Intent(ACTION_USB_PERMISSION)
+        intent.setPackage(ctx.getPackageName())
         flags = 0
         if int(BuildVersion.SDK_INT) >= 31:
             flags = PendingIntent.FLAG_MUTABLE
