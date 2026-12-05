@@ -11,6 +11,7 @@ from .base import DEFAULT_VID, DeviceDescriptor, HidTransport
 def is_android() -> bool:
     return (
         sys.platform == "android"
+        or "MAIN_ACTIVITY_HOST_CLASS_NAME" in os.environ
         or "ANDROID_ARGUMENT" in os.environ
         or "ANDROID_PRIVATE" in os.environ
         or "ANDROID_ROOT" in os.environ

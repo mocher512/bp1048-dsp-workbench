@@ -41,23 +41,37 @@ class AndroidUsbHidTransport(HidTransport):
 
     @staticmethod
     def _get_context_and_manager() -> tuple[Any, Any]:
+        import os
         from jnius import autoclass
 
         Context = autoclass("android.content.Context")
-        # Flet / python-for-android exposes the active Activity via PythonActivity or Flet's context
         activity = None
-        for cls_name in ("org.kivy.android.PythonActivity", "com.flet.flet.MainActivity"):
+
+        # 1. Official Flet Android way: MAIN_ACTIVITY_HOST_CLASS_NAME env var
+        host_cls_name = os.getenv("MAIN_ACTIVITY_HOST_CLASS_NAME")
+        if host_cls_name:
             try:
-                cls = autoclass(cls_name)
-                activity = getattr(cls, "mActivity", None)
-                if activity is not None:
-                    break
+                host_cls = autoclass(host_cls_name)
+                activity = getattr(host_cls, "mActivity", None)
             except Exception:
-                continue
+                activity = None
+
+        # 2. Fallback: ActivityThread.currentApplication()
         if activity is None:
-            ActivityThread = autoclass("android.app.ActivityThread")
-            activity = ActivityThread.currentApplication()
+            try:
+                ActivityThread = autoclass("android.app.ActivityThread")
+                activity = ActivityThread.currentApplication()
+            except Exception:
+                activity = None
+
+        if activity is None:
+            raise RuntimeError(
+                f"Nie udało się pobrać Android Activity/Context (MAIN_ACTIVITY_HOST_CLASS_NAME={host_cls_name!r})."
+            )
+
         usb_manager = activity.getSystemService(Context.USB_SERVICE)
+        if usb_manager is None:
+            raise RuntimeError("Android UsbManager (Context.USB_SERVICE) zwrócił None.")
         return activity, usb_manager
 
     @property
