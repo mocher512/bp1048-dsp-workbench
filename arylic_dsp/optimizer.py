@@ -7,7 +7,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from scipy.optimize import least_squares
+
+try:
+    from scipy.optimize import least_squares as _scipy_least_squares
+except ImportError:
+    _scipy_least_squares = None
 
 from .protocol import EqFilter, EqState
 
@@ -171,17 +175,18 @@ def fit_peq_bank(
         empty = EqState(enabled=False, pre_gain_db=0.0, filters=[EqFilter() for _ in range(10)])
         return empty, np.zeros_like(target_db)
 
-    # 2. Joint nonlinear least-squares refinement
+    # 2. Joint refinement (SciPy TRF on desktop; lightweight pure-NumPy coordinate descent fallback on Android)
     x0 = np.array([v for triple in init_params for v in triple], dtype=np.float64)
-    lb = []
-    ub = []
+    lb_list: list[float] = []
+    ub_list: list[float] = []
     log_fmin = math.log10(max(15.0, min_freq))
     log_fmax = math.log10(min(20000.0, max_freq))
     for ftype in init_types:
-        lb.extend([log_fmin, math.log10(0.35 if ftype in ("LS", "HS") else 0.4), -18.0])
-        ub.extend([log_fmax, math.log10(1.5 if ftype in ("LS", "HS") else 14.0), 18.0])
+        lb_list.extend([log_fmin, math.log10(0.35 if ftype in ("LS", "HS") else 0.4), -18.0])
+        ub_list.extend([log_fmax, math.log10(1.5 if ftype in ("LS", "HS") else 14.0), 18.0])
 
-    # Slight extra weight on the active band mask
+    lb_arr = np.array(lb_list, dtype=np.float64)
+    ub_arr = np.array(ub_list, dtype=np.float64)
     weights = np.where(mask, 1.0, 0.25)
 
     def residuals_fn(x: np.ndarray) -> np.ndarray:
@@ -193,22 +198,44 @@ def fit_peq_bank(
             curve += biquad_response_db_vec(ftype, fc, q, g, freqs)
         return (curve - fit_target) * weights
 
-    res = least_squares(
-        residuals_fn,
-        x0,
-        bounds=(lb, ub),
-        method="trf",
-        max_nfev=120,
-        ftol=1e-4,
-        xtol=1e-4,
-    )
+    if _scipy_least_squares is not None:
+        res = _scipy_least_squares(
+            residuals_fn,
+            x0,
+            bounds=(lb_arr, ub_arr),
+            method="trf",
+            max_nfev=120,
+            ftol=1e-4,
+            xtol=1e-4,
+        )
+        best_x = res.x
+    else:
+        # Pure-NumPy coordinate refinement (works on Android APK without SciPy/Fortran)
+        best_x = x0.copy()
+        best_cost = float(np.sum(residuals_fn(best_x) ** 2))
+        step_sizes = np.tile(np.array([0.04, 0.08, 1.2], dtype=np.float64), n_bands)
+        for _round in range(6):
+            improved = False
+            for idx_p in range(len(best_x)):
+                step = step_sizes[idx_p]
+                for sign in (1.0, -1.0):
+                    cand = best_x.copy()
+                    cand[idx_p] = np.clip(cand[idx_p] + sign * step, lb_arr[idx_p], ub_arr[idx_p])
+                    cost = float(np.sum(residuals_fn(cand) ** 2))
+                    if cost < best_cost:
+                        best_x = cand
+                        best_cost = cost
+                        improved = True
+                        break
+            if not improved:
+                step_sizes *= 0.5
 
     # 3. Quantize to BP1048 hardware resolution and build EqState
     fitted_filters: list[EqFilter] = []
     for i, ftype in enumerate(init_types):
-        fc = int(round(10.0 ** res.x[3 * i]))
-        q = round(float(10.0 ** res.x[3 * i + 1]), 3)
-        gain = round(float(res.x[3 * i + 2]), 2)
+        fc = int(round(10.0 ** best_x[3 * i]))
+        q = round(float(10.0 ** best_x[3 * i + 1]), 3)
+        gain = round(float(best_x[3 * i + 2]), 2)
         if abs(gain) < 0.15:
             continue
         fitted_filters.append(

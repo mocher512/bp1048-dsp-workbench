@@ -1,0 +1,1294 @@
+"""BP1048 DSP Workbench — Shared Apple-inspired Flet UI (Windows, Linux, Android)."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+import flet as ft
+
+from .. import apo
+from .. import optimizer as eq_opt
+from .. import presets as preset_mgr
+from .. import protocol as proto
+from ..hid_transport import ArylicDspDevice
+from . import theme as T
+from .eq_canvas import PeqCanvasChart
+
+FILTER_CODES = ["PK", "LS", "HS", "LP", "HP", "BP", "NH"]
+
+
+def _pm_control(
+    value: float | int,
+    *,
+    is_float: bool,
+    min_val: float,
+    max_val: float,
+    step: float,
+    decimals: int = 2,
+    suffix: str = "",
+    width: int = 62,
+    on_change: Callable[[float | int], None],
+    disabled: bool = False,
+) -> tuple[ft.Row, Callable[[float | int], None]]:
+    """Compact [+][value][-] control with left=+ and right=-."""
+    state = {"val": float(value) if is_float else int(value)}
+
+    def fmt(v: float | int) -> str:
+        return f"{float(v):.{decimals}f}{suffix}" if is_float else f"{int(round(v))}{suffix}"
+
+    txt = ft.TextField(
+        value=fmt(state["val"]),
+        width=width,
+        height=30,
+        text_size=12,
+        text_align=ft.TextAlign.CENTER,
+        content_padding=ft.Padding.symmetric(horizontal=4, vertical=2),
+        bgcolor=T.BG_ELEVATED,
+        border_color=T.BORDER_SUBTLE,
+        focused_border_color=T.ACCENT_BLUE,
+        border_radius=8,
+        disabled=disabled,
+    )
+
+    def commit(new_val: float | int) -> None:
+        clamped = max(min_val, min(max_val, float(new_val)))
+        state["val"] = round(clamped, decimals) if is_float else int(round(clamped))
+        txt.value = fmt(state["val"])
+        try:
+            txt.update()
+        except Exception:
+            pass
+        on_change(state["val"])
+
+    def on_submit(_e: Any) -> None:
+        raw = (txt.value or "").replace(suffix, "").replace(",", ".").strip()
+        try:
+            commit(float(raw) if is_float else int(round(float(raw))))
+        except ValueError:
+            txt.value = fmt(state["val"])
+            txt.update()
+
+    txt.on_submit = on_submit
+    txt.on_blur = on_submit
+
+    def make_btn(label: str, delta: float) -> ft.Container:
+        return ft.Container(
+            content=ft.Text(label, size=14, weight=ft.FontWeight.W_700, color=T.TEXT_MUTED if disabled else T.TEXT_PRIMARY),
+            width=26,
+            height=28,
+            alignment=ft.Alignment.CENTER,
+            bgcolor=T.BG_ELEVATED,
+            border=ft.Border.all(1, T.BORDER_SUBTLE),
+            border_radius=7,
+            ink=not disabled,
+            on_click=(None if disabled else (lambda _e, d=delta: commit(state["val"] + d))),
+        )
+
+    row = ft.Row(
+        controls=[make_btn("+", step), txt, make_btn("-", -step)],
+        spacing=3,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        tight=True,
+    )
+
+    def set_external(v: float | int) -> None:
+        state["val"] = round(float(v), decimals) if is_float else int(round(v))
+        txt.value = fmt(state["val"])
+
+    return row, set_external
+
+
+class Bp1048FletApp:
+    def __init__(self, page: ft.Page) -> None:
+        self.page = page
+        self.device = ArylicDspDevice()
+        self.full_state: dict[str, Any] | None = None
+        self.selected_eq_id: int | None = None
+        self.eq_draft: dict[str, Any] | None = None
+        self.active_tab: int = 0
+        self.show_main_sum: bool = True
+        self._gain_tasks: dict[int, asyncio.Task[Any]] = {}
+        self._filter_setters: dict[int, tuple[Callable[[Any], None], Callable[[Any], None]]] = {}
+
+        self._setup_page()
+        self._build_shell()
+        self.page.run_task(self._async_load_state)
+
+    def _setup_page(self) -> None:
+        self.page.title = "BP1048 DSP Workbench"
+        self.page.theme_mode = ft.ThemeMode.DARK
+        self.page.bgcolor = T.BG_CANVAS
+        self.page.padding = 0
+        self.page.window.width = 1360
+        self.page.window.height = 840
+        self.page.on_resize = self._on_resize
+
+    def _is_mobile(self) -> bool:
+        w = self.page.width or 1280
+        return w < 960
+
+    def _toast(self, msg: str, color: str = T.ACCENT_GREEN) -> None:
+        sb = ft.SnackBar(
+            content=ft.Text(msg, color=T.TEXT_PRIMARY, size=13),
+            bgcolor=T.BG_ELEVATED,
+            duration=3200,
+        )
+        self.page.show_dialog(sb)
+
+    # -----------------------------------------------------------------------
+    # Main Shell (Apple-style translucent topbar + responsive nav)
+    # -----------------------------------------------------------------------
+    def _build_shell(self) -> None:
+        self.conn_dot = ft.Container(width=10, height=10, border_radius=999, bgcolor=T.ACCENT_AMBER)
+        self.lbl_device = ft.Text("Łączenie z urządzeniem USB HID...", size=12, color=T.TEXT_SECONDARY)
+
+        self.dd_user_preset = ft.Dropdown(
+            width=210,
+            dense=True,
+            text_size=12,
+            content_padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+            bgcolor=T.BG_ELEVATED,
+            border_color=T.BORDER_SUBTLE,
+            border_radius=10,
+            hint_text="Preset DSP",
+        )
+
+        self.nav_pills_row = ft.Row(spacing=6, tight=True)
+        self._rebuild_nav_pills()
+
+        topbar = ft.Container(
+            bgcolor=T.BG_SURFACE,
+            border=ft.Border.only(bottom=ft.BorderSide(1, T.BORDER_SUBTLE)),
+            padding=ft.Padding.symmetric(horizontal=16, vertical=10),
+            content=ft.Row(
+                wrap=True,
+                spacing=12,
+                run_spacing=8,
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Row(
+                        spacing=10,
+                        tight=True,
+                        controls=[
+                            self.conn_dot,
+                            ft.Column(
+                                spacing=1,
+                                tight=True,
+                                controls=[
+                                    ft.Text("BP1048 DSP Workbench", size=16, weight=ft.FontWeight.W_700, color=T.TEXT_PRIMARY),
+                                    self.lbl_device,
+                                ],
+                            ),
+                        ],
+                    ),
+                    self.nav_pills_row,
+                    ft.Row(
+                        spacing=6,
+                        tight=True,
+                        wrap=True,
+                        controls=[
+                            self.dd_user_preset,
+                            ft.Button("Wczytaj", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.run_task(self._async_load_preset)),
+                            ft.OutlinedButton("Zapisz", on_click=lambda _: self._open_save_preset_dialog()),
+                            ft.IconButton(ft.Icons.REFRESH_ROUNDED, tooltip="Odśwież DSP", on_click=lambda _: self.page.run_task(self._async_load_state)),
+                            ft.Button("Zapisz Flash", bgcolor=T.ACCENT_AMBER, color="#111318", on_click=lambda _: self._confirm_save_flash()),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
+        self.body_host = ft.Container(expand=True, padding=ft.Padding.symmetric(horizontal=14, vertical=10))
+
+        self.mobile_nav = ft.NavigationBar(
+            visible=self._is_mobile(),
+            bgcolor=T.BG_SURFACE,
+            indicator_color="#330A84FF",
+            selected_index=0,
+            on_change=self._on_mobile_nav_change,
+            destinations=[
+                ft.NavigationBarDestination(icon=ft.Icons.EQUALIZER_ROUNDED, label="EQ & Gainy"),
+                ft.NavigationBarDestination(icon=ft.Icons.SETTINGS_INPUT_COMPONENT_ROUNDED, label="SPDIF / I/O"),
+                ft.NavigationBarDestination(icon=ft.Icons.TUNE_ROUNDED, label="Efekty"),
+                ft.NavigationBarDestination(icon=ft.Icons.USB_ROUNDED, label="USB Diag"),
+            ],
+        )
+
+        self.page.navigation_bar = self.mobile_nav
+        self.page.add(ft.Column(controls=[topbar, self.body_host], expand=True, spacing=0))
+
+    def _rebuild_nav_pills(self) -> None:
+        tabs = [
+            (0, "Filtry EQ & Gainy"),
+            (1, "SPDIF & I/O"),
+            (2, "Delay & Efekty"),
+            (3, "Diagnostyka USB"),
+        ]
+        self.nav_pills_row.visible = not self._is_mobile()
+        self.nav_pills_row.controls = [
+            ft.Container(
+                content=ft.Text(
+                    title,
+                    size=12,
+                    weight=ft.FontWeight.W_600,
+                    color=T.TEXT_PRIMARY if self.active_tab == idx else T.TEXT_SECONDARY,
+                ),
+                padding=ft.Padding.symmetric(horizontal=14, vertical=7),
+                border_radius=T.RADIUS_PILL,
+                bgcolor=T.ACCENT_BLUE if self.active_tab == idx else T.BG_ELEVATED,
+                animate=T.ANIM_FAST,
+                ink=True,
+                on_click=lambda _e, i=idx: self._switch_tab(i),
+            )
+            for idx, title in tabs
+        ]
+
+    def _switch_tab(self, idx: int) -> None:
+        self.active_tab = idx
+        self.mobile_nav.selected_index = idx
+        self._rebuild_nav_pills()
+        self._render_active_tab()
+        self.page.update()
+
+    def _on_mobile_nav_change(self, e: Any) -> None:
+        self._switch_tab(int(e.control.selected_index))
+
+    def _on_resize(self, _e: Any) -> None:
+        self.mobile_nav.visible = self._is_mobile()
+        self._rebuild_nav_pills()
+        if self.full_state:
+            self._render_active_tab()
+        self.page.update()
+
+    # -----------------------------------------------------------------------
+    # Device Data Loading (off UI thread!)
+    # -----------------------------------------------------------------------
+    def _effects_by_type(self, *types: int) -> list[dict[str, Any]]:
+        if not self.full_state:
+            return []
+        return [e for e in self.full_state["effects"] if e["effect_type"] in types]
+
+    def _find_effect(self, eid: int | None) -> dict[str, Any] | None:
+        if not self.full_state or eid is None:
+            return None
+        for e in self.full_state["effects"]:
+            if e["effect_id"] == eid:
+                return e
+        return None
+
+    async def _async_load_state(self) -> None:
+        self.conn_dot.bgcolor = T.ACCENT_AMBER
+        self.lbl_device.value = "Odczytywanie stanu DSP..."
+        self.page.update()
+        try:
+            def _read() -> dict[str, Any]:
+                if not self.device.connected:
+                    self.device.open()
+                return self.device.read_all()
+
+            self.full_state = await asyncio.to_thread(_read)
+            d = self.full_state["device"]
+            self.conn_dot.bgcolor = T.ACCENT_GREEN
+            self.lbl_device.value = (
+                f"{d['manufacturer']} {d['product']} (0x{d['vendor_id']:04X}:0x{d['product_id']:04X} • {d['transport']}) • {len(self.full_state['effects'])} bloków"
+            )
+            eqs = self._effects_by_type(proto.TYPE_EQ)
+            if self.selected_eq_id is None or not any(e["effect_id"] == self.selected_eq_id for e in eqs):
+                left = next((e for e in eqs if "left" in e["name"].lower()), None)
+                self.selected_eq_id = (left or eqs[0])["effect_id"] if eqs else None
+            self.eq_draft = None
+            self._refresh_presets_dropdown()
+            self._render_active_tab()
+            self.page.update()
+        except Exception as exc:
+            self.conn_dot.bgcolor = T.ACCENT_RED
+            self.lbl_device.value = f"Rozłączono: {exc}"
+            self._refresh_presets_dropdown()
+            self._render_active_tab()
+            self._toast(f"Błąd USB: {exc}", T.ACCENT_RED)
+            self.page.update()
+
+    def _refresh_presets_dropdown(self) -> None:
+        items = preset_mgr.list_user_presets()
+        self.dd_user_preset.options = [ft.DropdownOption(key=it["path"], text=it["name"]) for it in items]
+        if items and not self.dd_user_preset.value:
+            self.dd_user_preset.value = items[0]["path"]
+
+    def _render_active_tab(self) -> None:
+        if self.active_tab == 0:
+            self.body_host.content = self._build_tab_eq_and_gains()
+        elif self.active_tab == 1:
+            self.body_host.content = self._build_tab_io()
+        elif self.active_tab == 2:
+            self.body_host.content = self._build_tab_fx()
+        else:
+            self.body_host.content = self._build_tab_diagnostics()
+
+    # -----------------------------------------------------------------------
+    # TAB 0: Compact Gains (top) + Tall PEQ Chart (left) + Compact 10-band Table (right)
+    # -----------------------------------------------------------------------
+    def _build_tab_eq_and_gains(self) -> ft.Control:
+        if not self.full_state:
+            return ft.Container(
+                alignment=ft.Alignment.CENTER,
+                expand=True,
+                content=ft.Column(
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    alignment=ft.MainAxisAlignment.CENTER,
+                    spacing=12,
+                    controls=[
+                        ft.Icon(ft.Icons.USB_OFF_ROUNDED, size=48, color=T.TEXT_MUTED),
+                        ft.Text("Brak połączenia z układem BP1048 / Arylic", size=16, weight=ft.FontWeight.W_600),
+                        ft.Text("Podłącz wzmacniacz kablem USB (lub USB-C OTG na Androidzie) i kliknij Odśwież.", color=T.TEXT_SECONDARY, size=13),
+                        ft.Button("Połącz ponownie", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.run_task(self._async_load_state)),
+                    ],
+                ),
+            )
+
+        # 1. Compact Gains bar ABOVE EQ channel selector
+        gains = self._effects_by_type(proto.TYPE_GAIN)
+        gain_tiles: list[ft.Control] = []
+        for g in gains:
+            st = g["state"]
+            eid = g["effect_id"]
+            short = g["name"].replace("Source Pregain - ", "Src: ")
+            chk = ft.Checkbox(label=short, value=bool(st["enabled"]), label_style=ft.TextStyle(size=12, weight=ft.FontWeight.W_600))
+            pm_row, _ = _pm_control(
+                float(st["gain_db"]),
+                is_float=True,
+                min_val=-30.0,
+                max_val=12.0,
+                step=0.1,
+                decimals=1,
+                suffix=" dB",
+                width=60,
+                on_change=lambda v, eff=g, e_id=eid, c=chk: self._schedule_gain_write(eff, e_id, bool(c.value), float(v)),
+            )
+            chk.on_change = lambda _e, eff=g, e_id=eid, c=chk, s=st: self._schedule_gain_write(eff, e_id, bool(c.value), float(eff["state"]["gain_db"]))
+            gain_tiles.append(
+                ft.Container(
+                    bgcolor=T.BG_ELEVATED,
+                    border=ft.Border.all(1, T.BORDER_SUBTLE),
+                    border_radius=10,
+                    padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                    content=ft.Row(controls=[chk, pm_row], spacing=4, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                )
+            )
+        gains_bar = T.card(
+            padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+            content=ft.Row(controls=gain_tiles, wrap=True, spacing=8, run_spacing=6),
+        )
+
+        # 2. EQ Channel selector + APO / Optimizer buttons
+        eqs = self._effects_by_type(proto.TYPE_EQ)
+        ch_pills = []
+        for e in eqs:
+            eid = e["effect_id"]
+            active = eid == self.selected_eq_id
+            ch_pills.append(
+                ft.Container(
+                    content=ft.Text(
+                        f"{e['name']} ({e['state']['active_count']}/10)",
+                        size=12,
+                        weight=ft.FontWeight.W_600,
+                        color=T.TEXT_PRIMARY if active else T.TEXT_SECONDARY,
+                    ),
+                    padding=ft.Padding.symmetric(horizontal=12, vertical=7),
+                    border_radius=T.RADIUS_PILL,
+                    bgcolor=T.ACCENT_BLUE if active else T.BG_ELEVATED,
+                    border=ft.Border.all(1, T.ACCENT_BLUE if active else T.BORDER_SUBTLE),
+                    ink=True,
+                    on_click=lambda _e, target=eid: self._select_eq_channel(target),
+                )
+            )
+
+        dd_builtin = ft.Dropdown(
+            width=175,
+            dense=True,
+            text_size=12,
+            hint_text="Preset EQ...",
+            bgcolor=T.BG_ELEVATED,
+            border_color=T.BORDER_SUBTLE,
+            border_radius=10,
+            options=[ft.DropdownOption(key=k, text=k) for k in preset_mgr.BUILTIN_EQ_PRESETS],
+            on_select=lambda e: self._apply_builtin_eq_preset(e.control.value),
+        )
+
+        channel_bar = ft.Row(
+            wrap=True,
+            spacing=8,
+            run_spacing=8,
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            controls=[
+                ft.Row(controls=ch_pills, wrap=True, spacing=6, tight=True),
+                ft.Row(
+                    wrap=True,
+                    spacing=6,
+                    tight=True,
+                    controls=[
+                        dd_builtin,
+                        ft.Button("Import APO", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self._open_apo_import_dialog()),
+                        ft.Button("Rozłóż >10 (Main+L+R)", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda _: self._open_smart_split_dialog()),
+                        ft.OutlinedButton("Eksport L+R+Gainy", on_click=lambda _: self._export_combined_apo_dialog()),
+                    ],
+                ),
+            ],
+        )
+
+        # Ensure draft for active channel
+        current = self._find_effect(self.selected_eq_id)
+        if current and (self.eq_draft is None or self.eq_draft.get("_eid") != self.selected_eq_id):
+            self.eq_draft = copy.deepcopy(current["state"])
+            self.eq_draft["_eid"] = self.selected_eq_id
+
+        # 3. Chart (LEFT)
+        mobile = self._is_mobile()
+        page_w = float(self.page.width or 1320)
+        chart_w = max(320.0, page_w - 48.0) if mobile else max(460.0, page_w - 570.0)
+        chart_h = 260.0 if mobile else max(360.0, float(self.page.height or 820) - 340.0)
+
+        self._filter_setters.clear()
+        self.peq_chart = PeqCanvasChart(
+            width=chart_w,
+            height=chart_h,
+            on_filter_drag=self._on_chart_filter_drag,
+        )
+        self._update_chart_data()
+
+        chk_eq_en = ft.Checkbox(
+            label="Blok EQ aktywny",
+            value=bool(self.eq_draft["enabled"]) if self.eq_draft else False,
+            on_change=lambda e: self._set_eq_header("enabled", bool(e.control.value)),
+        )
+        pm_pregain, _ = _pm_control(
+            float(self.eq_draft["pre_gain_db"]) if self.eq_draft else 0.0,
+            is_float=True,
+            min_val=-24.0,
+            max_val=12.0,
+            step=0.01,
+            decimals=2,
+            suffix=" dB",
+            width=68,
+            on_change=lambda v: self._set_eq_header("pre_gain_db", float(v)),
+        )
+        chk_sum = ft.Checkbox(
+            label="Suma z Main EQ",
+            value=self.show_main_sum,
+            on_change=lambda e: self._toggle_show_sum(bool(e.control.value)),
+        )
+
+        chart_card = T.card(
+            expand=not mobile,
+            content=ft.Column(
+                spacing=8,
+                controls=[
+                    ft.Row(
+                        wrap=True,
+                        spacing=10,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[chk_eq_en, ft.Text("PreGain:", size=12, color=T.TEXT_SECONDARY), pm_pregain, chk_sum],
+                    ),
+                    self.peq_chart.control,
+                    ft.Row(
+                        wrap=True,
+                        spacing=8,
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Row(
+                                spacing=6,
+                                tight=True,
+                                controls=[
+                                    ft.OutlinedButton("Kopiuj L ↔ R", on_click=lambda _: self.page.run_task(self._async_copy_lr)),
+                                    ft.OutlinedButton("Wyzeruj EQ", on_click=lambda _: self._reset_eq()),
+                                ],
+                            ),
+                            ft.Button(
+                                "Zastosuj EQ do DSP (RAM)",
+                                bgcolor=T.ACCENT_GREEN,
+                                color="#09120B",
+                                on_click=lambda _: self.page.run_task(self._async_apply_eq),
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
+        # 4. Compact 10-band Filter Table (RIGHT)
+        filter_rows: list[ft.Control] = []
+        if self.eq_draft:
+            for idx, flt in enumerate(self.eq_draft["filters"][:10]):
+                no_gain = flt["type"] in ("LP", "HP", "BP", "NH")
+                c_en = ft.Checkbox(
+                    value=bool(flt["enabled"]),
+                    on_change=lambda e, r=idx: self._on_filter_edit(r, "enabled", bool(e.control.value)),
+                )
+                dd_type = ft.Dropdown(
+                    value=flt["type"],
+                    width=68,
+                    dense=True,
+                    text_size=11,
+                    content_padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+                    bgcolor=T.BG_ELEVATED,
+                    border_color=T.BORDER_SUBTLE,
+                    border_radius=8,
+                    options=[ft.DropdownOption(key=c, text=c) for c in FILTER_CODES],
+                    on_select=lambda e, r=idx: self._on_filter_type_edit(r, str(e.control.value)),
+                )
+                pm_freq, set_freq = _pm_control(
+                    int(flt["freq_hz"]),
+                    is_float=False,
+                    min_val=10,
+                    max_val=24000,
+                    step=1,
+                    suffix=" Hz",
+                    width=60,
+                    on_change=lambda v, r=idx: self._on_filter_edit(r, "freq_hz", int(v)),
+                )
+                pm_q, _ = _pm_control(
+                    float(flt["q"]),
+                    is_float=True,
+                    min_val=0.05,
+                    max_val=30.0,
+                    step=0.001,
+                    decimals=3,
+                    width=56,
+                    on_change=lambda v, r=idx: self._on_filter_edit(r, "q", float(v)),
+                )
+                pm_gain, set_gain = _pm_control(
+                    float(flt["gain_db"]),
+                    is_float=True,
+                    min_val=-24.0,
+                    max_val=24.0,
+                    step=0.01,
+                    decimals=2,
+                    suffix=" dB",
+                    width=62,
+                    disabled=no_gain,
+                    on_change=lambda v, r=idx: self._on_filter_edit(r, "gain_db", float(v)),
+                )
+                self._filter_setters[idx] = (set_freq, set_gain)
+
+                filter_rows.append(
+                    ft.Container(
+                        padding=ft.Padding.symmetric(horizontal=4, vertical=2),
+                        border=ft.Border.only(bottom=ft.BorderSide(1, "#1D212D")),
+                        content=ft.Row(
+                            spacing=4,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.Text(f"F{idx+1}", width=22, size=11, weight=ft.FontWeight.W_700, color=T.ACCENT_BLUE),
+                                c_en,
+                                dd_type,
+                                pm_freq,
+                                pm_q,
+                                pm_gain,
+                            ],
+                        ),
+                    )
+                )
+
+        active_cnt = sum(1 for f in (self.eq_draft["filters"] if self.eq_draft else []) if f.get("enabled"))
+        filters_card = T.card(
+            padding=10,
+            content=ft.Column(
+                spacing=6,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Text(f"Filtry EQ ({active_cnt}/10)", size=13, weight=ft.FontWeight.W_700),
+                            ft.Button(
+                                "+ Dodaj filtr (upchnij w 10)",
+                                bgcolor=T.ACCENT_BLUE,
+                                color=T.TEXT_PRIMARY,
+                                on_click=lambda _: self._open_add_filter_dialog(),
+                            ),
+                        ],
+                    ),
+                    ft.Column(controls=filter_rows, spacing=2, scroll=ft.ScrollMode.AUTO),
+                ],
+            ),
+        )
+        if not mobile:
+            filters_card.width = 515
+
+        main_area = (
+            ft.Column(controls=[chart_card, filters_card], spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
+            if mobile
+            else ft.Row(controls=[chart_card, filters_card], spacing=10, vertical_alignment=ft.CrossAxisAlignment.START, expand=True)
+        )
+
+        return ft.Column(
+            controls=[gains_bar, channel_bar, main_area],
+            spacing=8,
+            expand=True,
+            scroll=ft.ScrollMode.AUTO if mobile else None,
+        )
+
+    def _select_eq_channel(self, eid: int) -> None:
+        self.selected_eq_id = eid
+        self.eq_draft = None
+        self._render_active_tab()
+        self.page.update()
+
+    def _set_eq_header(self, key: str, val: Any) -> None:
+        if not self.eq_draft:
+            return
+        self.eq_draft[key] = val
+        self._update_chart_data()
+
+    def _toggle_show_sum(self, val: bool) -> None:
+        self.show_main_sum = val
+        self._update_chart_data()
+
+    def _on_filter_edit(self, row: int, key: str, val: Any) -> None:
+        if not self.eq_draft:
+            return
+        self.eq_draft["filters"][row][key] = val
+        self._update_chart_data()
+
+    def _on_filter_type_edit(self, row: int, ftype: str) -> None:
+        if not self.eq_draft:
+            return
+        self.eq_draft["filters"][row]["type"] = ftype
+        self._render_active_tab()
+        self.page.update()
+
+    def _on_chart_filter_drag(self, idx: int, new_freq: int, new_gain: float) -> None:
+        setters = self._filter_setters.get(idx)
+        if setters:
+            set_f, set_g = setters
+            set_f(new_freq)
+            set_g(new_gain)
+            try:
+                self.page.update()
+            except Exception:
+                pass
+
+    def _update_chart_data(self) -> None:
+        if not hasattr(self, "peq_chart") or not self.eq_draft:
+            return
+        overlays: list[tuple[str, str, bool, list[dict[str, Any]]]] = []
+        if self.show_main_sum and self.full_state:
+            eqs = self._effects_by_type(proto.TYPE_EQ)
+            current = self._find_effect(self.selected_eq_id)
+            main_eff = next((e for e in eqs if "main" in e["name"].lower()), None)
+            if current and main_eff:
+                if "main" in current["name"].lower():
+                    l_eff = next((e for e in eqs if "left" in e["name"].lower()), None)
+                    r_eff = next((e for e in eqs if "right" in e["name"].lower()), None)
+                    if l_eff:
+                        overlays.append(("Main + Left", T.ACCENT_GREEN, True, [self.eq_draft, l_eff["state"]]))
+                    if r_eff:
+                        overlays.append(("Main + Right", T.ACCENT_RED, True, [self.eq_draft, r_eff["state"]]))
+                else:
+                    overlays.append(("Main EQ", "#64748B", True, [main_eff["state"]]))
+                    overlays.append((f"Suma: Main + {current['name']}", T.ACCENT_AMBER, True, [main_eff["state"], self.eq_draft]))
+        self.peq_chart.set_data(self.eq_draft, overlays=overlays)
+
+    def _schedule_gain_write(self, eff: dict[str, Any], eid: int, enabled: bool, gain_db: float) -> None:
+        eff["state"]["enabled"] = enabled
+        eff["state"]["gain_db"] = gain_db
+        prev = self._gain_tasks.get(eid)
+        if prev and not prev.done():
+            prev.cancel()
+
+        async def _debounced() -> None:
+            await asyncio.sleep(0.18)
+            try:
+                updated = await asyncio.to_thread(self.device.write_gain, eid, enabled, False, gain_db)
+                eff["state"] = updated
+            except Exception as exc:
+                self._toast(f"Błąd zapisu Gain: {exc}", T.ACCENT_RED)
+
+        self._gain_tasks[eid] = self.page.run_task(_debounced)
+
+    async def _async_apply_eq(self) -> None:
+        if not self.eq_draft or self.selected_eq_id is None:
+            return
+        try:
+            eq_obj = proto.EqState.from_dict(self.eq_draft)
+            updated = await asyncio.to_thread(self.device.write_eq, self.selected_eq_id, eq_obj)
+            eff = self._find_effect(self.selected_eq_id)
+            if eff:
+                eff["state"] = updated
+            self.eq_draft = copy.deepcopy(updated)
+            self.eq_draft["_eid"] = self.selected_eq_id
+            self._render_active_tab()
+            self._toast(f"Zastosowano {eff['name'] if eff else 'EQ'} w DSP (RAM).")
+            self.page.update()
+        except Exception as exc:
+            self._toast(f"Błąd zapisu EQ: {exc}", T.ACCENT_RED)
+
+    def _reset_eq(self) -> None:
+        if not self.eq_draft:
+            return
+        self.eq_draft["pre_gain_db"] = 0.0
+        self.eq_draft["filters"] = [{"enabled": False, "type": "PK", "freq_hz": 1000, "q": 0.707, "gain_db": 0.0} for _ in range(10)]
+        self._render_active_tab()
+        self._toast("Wyzerowano tabelę EQ (kliknij Zastosuj, aby wysłać).")
+        self.page.update()
+
+    async def _async_copy_lr(self) -> None:
+        eqs = self._effects_by_type(proto.TYPE_EQ)
+        left = next((e for e in eqs if "left" in e["name"].lower()), None)
+        right = next((e for e in eqs if "right" in e["name"].lower()), None)
+        if not left or not right or not self.eq_draft:
+            return
+        target = right if self.selected_eq_id == left["effect_id"] else left
+        try:
+            updated = await asyncio.to_thread(self.device.write_eq, target["effect_id"], proto.EqState.from_dict(self.eq_draft))
+            target["state"] = updated
+            self._render_active_tab()
+            self._toast(f"Skopiowano filtry do {target['name']}.")
+            self.page.update()
+        except Exception as exc:
+            self._toast(f"Błąd kopiowania: {exc}", T.ACCENT_RED)
+
+    def _apply_builtin_eq_preset(self, pname: str | None) -> None:
+        if not pname or self.selected_eq_id is None:
+            return
+        preset_eq = preset_mgr.BUILTIN_EQ_PRESETS.get(pname)
+        if not preset_eq:
+            return
+        self.eq_draft = copy.deepcopy(preset_eq)
+        self.eq_draft["_eid"] = self.selected_eq_id
+        self._render_active_tab()
+        self._toast(f"Załadowano preset EQ '{pname}' (kliknij Zastosuj EQ do DSP).")
+        self.page.update()
+
+    # -----------------------------------------------------------------------
+    # TAB 1: SPDIF & I/O Extension Modes
+    # -----------------------------------------------------------------------
+    def _build_tab_io(self) -> ft.Control:
+        if not self.full_state:
+            return ft.Text("Połącz się najpierw z urządzeniem.", color=T.TEXT_SECONDARY)
+
+        blocks = self._effects_by_type(*proto.USER_EFFECT_TYPES)
+        controls: list[ft.Control] = []
+
+        spdif_block = next((b for b in blocks if "spdif" in b["name"].lower()), None)
+        if spdif_block and spdif_block["state"].get("params"):
+            p0 = spdif_block["state"]["params"][0]
+            cur_lbl = p0.get("value_label", "")
+            tiles = [
+                ("SPDIF IN", "Wejście optyczne (SPDIF IN)", "Płytka SPDIF Input (TV / PC → wzmacniacz)"),
+                ("SPDIF OUT", "Wyjście optyczne (SPDIF OUT)", "Płytka SPDIF Output (wzmacniacz → zewnętrzny DAC)"),
+                ("NOT USED", "Wyłączone (NOT USED)", "Brak podłączonej płytki optycznej"),
+            ]
+            tile_controls = []
+            for opt_lbl, title, desc in tiles:
+                is_act = cur_lbl == opt_lbl
+                tile_controls.append(
+                    ft.Container(
+                        expand=True,
+                        padding=14,
+                        bgcolor="#122B1E" if is_act else T.BG_ELEVATED,
+                        border=ft.Border.all(2 if is_act else 1, T.ACCENT_GREEN if is_act else T.BORDER_SUBTLE),
+                        border_radius=12,
+                        ink=True,
+                        on_click=lambda _e, blk=spdif_block, lbl=opt_lbl, opts=p0["options"]: self.page.run_task(
+                            self._async_set_spdif, blk, lbl, opts
+                        ),
+                        content=ft.Column(
+                            spacing=4,
+                            controls=[
+                                ft.Text(title, size=14, weight=ft.FontWeight.W_700, color=T.TEXT_PRIMARY),
+                                ft.Text(desc, size=12, color=T.TEXT_SECONDARY),
+                            ],
+                        ),
+                    )
+                )
+            controls.append(
+                T.card(
+                    content=ft.Column(
+                        spacing=10,
+                        controls=[
+                            ft.Row(
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                controls=[
+                                    ft.Text("Złącze optyczne (PIN: SPDIF)", size=16, weight=ft.FontWeight.W_700),
+                                    ft.Container(
+                                        padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+                                        border_radius=T.RADIUS_PILL,
+                                        bgcolor="#220A84FF",
+                                        content=ft.Text(f"Aktualnie: {cur_lbl}", size=12, color=T.ACCENT_BLUE, weight=ft.FontWeight.W_600),
+                                    ),
+                                ],
+                            ),
+                            ft.Text("Po zmianie trybu SPDIF kliknij 'Zapisz Flash' i zrestartuj zasilanie wzmacniacza.", size=12, color=T.TEXT_SECONDARY),
+                            ft.Row(controls=tile_controls, wrap=self._is_mobile(), spacing=10),
+                        ],
+                    )
+                )
+            )
+
+        block_cards: list[ft.Control] = []
+        for b in blocks:
+            st = b["state"]
+            chk = ft.Checkbox(label="Blok aktywny", value=bool(st.get("enabled", False)))
+            p_getters: list[tuple[int, Callable[[], int]]] = []
+            p_rows: list[ft.Control] = [chk]
+            for p in st.get("params", []):
+                sel = int(p["selector"])
+                if p["type"] == "select":
+                    dd = ft.Dropdown(
+                        value=str(p["value"]),
+                        dense=True,
+                        expand=True,
+                        bgcolor=T.BG_ELEVATED,
+                        border_color=T.BORDER_SUBTLE,
+                        options=[ft.DropdownOption(key=str(i), text=f"{i}: {o}") for i, o in enumerate(p.get("options", []))],
+                    )
+                    p_getters.append((sel, lambda d=dd: int(d.value or "0")))
+                    p_rows.append(ft.Row(controls=[ft.Text(p["name"] + ":", width=90, color=T.TEXT_SECONDARY), dd]))
+                elif p["type"] == "bool":
+                    cb = ft.Checkbox(label=p["name"], value=bool(p["value"]))
+                    p_getters.append((sel, lambda c=cb: 1 if c.value else 0))
+                    p_rows.append(cb)
+
+            p_rows.append(
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.END,
+                    controls=[
+                        ft.Button(
+                            "Zastosuj",
+                            bgcolor=T.ACCENT_BLUE,
+                            color=T.TEXT_PRIMARY,
+                            on_click=lambda _e, blk=b, c=chk, pg=p_getters: self.page.run_task(self._async_apply_user_block, blk, bool(c.value), pg),
+                        )
+                    ],
+                )
+            )
+            block_cards.append(
+                T.card(
+                    content=ft.Column(
+                        spacing=8,
+                        controls=[ft.Text(f"{b['name']} ({b['effect_id_hex']})", size=14, weight=ft.FontWeight.W_700), *p_rows],
+                    )
+                )
+            )
+
+        controls.append(ft.Column(controls=block_cards, spacing=10))
+        return ft.Column(controls=controls, spacing=12, scroll=ft.ScrollMode.AUTO, expand=True)
+
+    async def _async_set_spdif(self, blk: dict[str, Any], target_lbl: str, opts: list[str]) -> None:
+        if target_lbl not in opts:
+            return
+        idx = opts.index(target_lbl)
+        try:
+            blk["state"] = await asyncio.to_thread(self.device.write_user_effect, blk["effect_id"], True, {1: idx})
+            self._render_active_tab()
+            self._toast(f"PIN: SPDIF → {target_lbl}. Kliknij 'Zapisz Flash' i zrestartuj zasilanie!")
+            self.page.update()
+        except Exception as exc:
+            self._toast(f"Błąd SPDIF: {exc}", T.ACCENT_RED)
+
+    async def _async_apply_user_block(self, blk: dict[str, Any], enabled: bool, p_getters: list[tuple[int, Callable[[], int]]]) -> None:
+        pmap = {sel: fn() for sel, fn in p_getters}
+        try:
+            blk["state"] = await asyncio.to_thread(self.device.write_user_effect, blk["effect_id"], enabled, pmap)
+            self._render_active_tab()
+            self._toast(f"Zaktualizowano {blk['name']} w RAM.")
+            self.page.update()
+        except Exception as exc:
+            self._toast(f"Błąd I/O: {exc}", T.ACCENT_RED)
+
+    # -----------------------------------------------------------------------
+    # TAB 2: Delay, Effects & Backup
+    # -----------------------------------------------------------------------
+    def _build_tab_fx(self) -> ft.Control:
+        if not self.full_state:
+            return ft.Text("Połącz się najpierw z urządzeniem.", color=T.TEXT_SECONDARY)
+
+        cards: list[ft.Control] = []
+        for eff in self._effects_by_type(proto.TYPE_DELAY, proto.TYPE_VIRTUAL_BASS, proto.TYPE_MV3D_PLUS, proto.TYPE_STEREO_WIDEN, proto.TYPE_EXCITER, proto.TYPE_DRC):
+            st = eff["state"]
+            eid = eff["effect_id"]
+            chk = ft.Checkbox(
+                label=f"{eff['name']} ({eff['effect_id_hex']})",
+                value=bool(st.get("enabled", False)),
+                on_change=lambda e, ef=eff, e_id=eid: self.page.run_task(self._async_toggle_fx, ef, e_id, bool(e.control.value)),
+            )
+            cards.append(T.card(content=chk, padding=12))
+
+        return ft.Column(controls=cards, spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
+
+    async def _async_toggle_fx(self, eff: dict[str, Any], eid: int, enabled: bool) -> None:
+        try:
+            eff["state"] = await asyncio.to_thread(self.device.write_param_u16, eid, 0, 1 if enabled else 0)
+            self._toast(f"{eff['name']}: {'ON' if enabled else 'OFF'}")
+        except Exception as exc:
+            self._toast(f"Błąd efektu: {exc}", T.ACCENT_RED)
+
+    # -----------------------------------------------------------------------
+    # TAB 3: USB Diagnostics (Desktop & Android OTG PoC)
+    # -----------------------------------------------------------------------
+    def _build_tab_diagnostics(self) -> ft.Control:
+        diag = self.device.diagnostics()
+        self.txt_diag = ft.Text(
+            json.dumps(diag, indent=2, ensure_ascii=False),
+            font_family="Consolas, monospace",
+            size=12,
+            selectable=True,
+            color=T.TEXT_SECONDARY,
+        )
+        return ft.Column(
+            spacing=12,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
+            controls=[
+                T.card(
+                    content=ft.Column(
+                        spacing=10,
+                        controls=[
+                            ft.Text("Diagnostyka USB HID (Desktop & Android OTG)", size=16, weight=ft.FontWeight.W_700),
+                            ft.Row(
+                                wrap=True,
+                                spacing=8,
+                                controls=[
+                                    ft.Button("Rozłącz i połącz ponownie", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.run_task(self._async_reconnect)),
+                                    ft.Button("Test odczytu/zapisu (odwracalny)", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda _: self.page.run_task(self._async_usb_self_test)),
+                                ],
+                            ),
+                            ft.Container(
+                                bgcolor="#0B0D13",
+                                border=ft.Border.all(1, T.BORDER_SUBTLE),
+                                border_radius=10,
+                                padding=12,
+                                content=self.txt_diag,
+                            ),
+                        ],
+                    )
+                )
+            ],
+        )
+
+    async def _async_reconnect(self) -> None:
+        await asyncio.to_thread(self.device.close)
+        await self._async_load_state()
+        self._toast("Połączono ponownie z urządzeniem.")
+
+    async def _async_usb_self_test(self) -> None:
+        try:
+            def _test() -> str:
+                if not self.device.connected:
+                    self.device.open()
+                sys_info = self.device.get_system_info()
+                eqs = [e for e in self.device.catalog if e.effect_type == proto.TYPE_EQ]
+                if not eqs:
+                    return f"System OK ({sys_info['raw_hex']}), brak bloków EQ."
+                target = eqs[0]
+                orig = self.device.read_effect(target.effect_id)
+                after = self.device.write_eq(target.effect_id, proto.EqState.from_dict(orig))
+                ok = orig == after
+                return f"System={sys_info['raw_hex']} | Read/Write roundtrip na {target.name}: {'OK (100% zgodność)' if ok else 'ROZBIEŻNOŚĆ'}"
+
+            msg = await asyncio.to_thread(_test)
+            self._toast(msg)
+        except Exception as exc:
+            self._toast(f"Test USB nieudany: {exc}", T.ACCENT_RED)
+
+    # -----------------------------------------------------------------------
+    # Dialogs: Presets, Flash, Add+Refit Filter, Import APO, Smart Split, Export APO
+    # -----------------------------------------------------------------------
+    async def _async_load_preset(self) -> None:
+        path = self.dd_user_preset.value
+        if not path:
+            return
+        try:
+            data = preset_mgr.load_user_preset(path)
+            count = await asyncio.to_thread(self.device.apply_effects_snapshot, data.get("effects", []))
+            await self._async_load_state()
+            self._toast(f"Wczytano preset '{data.get('preset_name', Path(path).stem)}' ({count} bloków).")
+        except Exception as exc:
+            self._toast(f"Błąd presetu: {exc}", T.ACCENT_RED)
+
+    def _open_save_preset_dialog(self) -> None:
+        tf = ft.TextField(label="Nazwa presetu", autofocus=True, hint_text="np. Biurko - SoundID")
+
+        async def _do_save(_e: Any) -> None:
+            name = (tf.value or "").strip()
+            if not name:
+                return
+            self.page.pop_dialog()
+            fresh = await asyncio.to_thread(self.device.read_all)
+            p = preset_mgr.save_user_preset(name, fresh)
+            self._refresh_presets_dropdown()
+            self.dd_user_preset.value = str(p)
+            self._toast(f"Zapisano preset '{name}'.")
+            self.page.update()
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Zapisz preset DSP"),
+            content=tf,
+            actions=[
+                ft.TextButton("Anuluj", on_click=lambda _: self.page.pop_dialog()),
+                ft.Button("Zapisz", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda e: self.page.run_task(_do_save, e)),
+            ],
+        )
+        self.page.show_dialog(dlg)
+
+    def _confirm_save_flash(self) -> None:
+        async def _do_flash(_e: Any) -> None:
+            self.page.pop_dialog()
+            try:
+                await asyncio.to_thread(self.device.save_to_flash)
+                self._toast("Zapisano na stałe do pamięci Flash wzmacniacza!")
+            except Exception as exc:
+                self._toast(f"Błąd zapisu do Flash: {exc}", T.ACCENT_RED)
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Zapisz do pamięci Flash"),
+            content=ft.Text("Zapisać bieżące ustawienia DSP i trybów I/O na stałe w pamięci Flash wzmacniacza?"),
+            actions=[
+                ft.TextButton("Anuluj", on_click=lambda _: self.page.pop_dialog()),
+                ft.Button("Zapisz do Flash", bgcolor=T.ACCENT_AMBER, color="#111318", on_click=lambda e: self.page.run_task(_do_flash, e)),
+            ],
+        )
+        self.page.show_dialog(dlg)
+
+    def _open_add_filter_dialog(self) -> None:
+        if not self.eq_draft:
+            return
+        active_cnt = sum(1 for f in self.eq_draft["filters"] if f.get("enabled"))
+        f_state = {"type": "PK", "freq_hz": 1000, "q": 1.414, "gain_db": -3.0}
+
+        dd_t = ft.Dropdown(value="PK", width=120, dense=True, options=[ft.DropdownOption(key=c, text=c) for c in FILTER_CODES], on_select=lambda e: f_state.__setitem__("type", str(e.control.value)))
+        pm_f, _ = _pm_control(1000, is_float=False, min_val=10, max_val=24000, step=1, suffix=" Hz", width=74, on_change=lambda v: f_state.__setitem__("freq_hz", int(v)))
+        pm_q, _ = _pm_control(1.414, is_float=True, min_val=0.05, max_val=30.0, step=0.001, decimals=3, width=74, on_change=lambda v: f_state.__setitem__("q", float(v)))
+        pm_g, _ = _pm_control(-3.0, is_float=True, min_val=-24.0, max_val=24.0, step=0.01, decimals=2, suffix=" dB", width=74, on_change=lambda v: f_state.__setitem__("gain_db", float(v)))
+
+        async def _apply(_e: Any) -> None:
+            self.page.pop_dialog()
+            new_flt = proto.EqFilter(True, f_state["type"], f_state["freq_hz"], f_state["q"], f_state["gain_db"])
+            if active_cnt < 10:
+                for i, f in enumerate(self.eq_draft["filters"]):
+                    if not f.get("enabled"):
+                        self.eq_draft["filters"][i] = new_flt.to_dict()
+                        break
+                self.eq_draft["enabled"] = True
+                self._render_active_tab()
+                self._toast("Dodano filtr w wolny slot.")
+                self.page.update()
+                return
+
+            self._toast("Przeliczanie 11 filtrów w limicie 10 pasm...", T.ACCENT_AMBER)
+            def _fit() -> tuple[dict[str, Any], float]:
+                all_11 = [proto.EqFilter.from_dict(f) for f in self.eq_draft["filters"] if f.get("enabled")] + [new_flt]
+                freqs = eq_opt.DEFAULT_FREQS
+                target = eq_opt.eval_filter_list_db(all_11, 0.0, freqs)
+                st, curve = eq_opt.fit_peq_bank(target, freqs, max_bands=10, stop_tol_db=0.05)
+                st.pre_gain_db = float(self.eq_draft.get("pre_gain_db", 0.0))
+                rmse = float(((curve - target) ** 2).mean() ** 0.5)
+                return st.to_dict(), rmse
+
+            fitted_dict, rmse = await asyncio.to_thread(_fit)
+            fitted_dict["_eid"] = self.selected_eq_id
+            self.eq_draft = fitted_dict
+            self._render_active_tab()
+            self._toast(f"Upchnięto 11 filtrów w 10 pasmach (RMSE={rmse:.2f} dB). Kliknij Zastosuj EQ do DSP.")
+            self.page.update()
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Dodaj filtr (upchnij w 10 pasmach)" if active_cnt >= 10 else "Dodaj filtr"),
+            content=ft.Column(
+                tight=True,
+                spacing=8,
+                controls=[
+                    ft.Text("Wszystkie 10 pasm zajęte — krzywa 11 filtrów zostanie przeliczona do 10 pasm." if active_cnt >= 10 else f"Aktywnych pasm: {active_cnt}/10", size=12, color=T.ACCENT_AMBER if active_cnt >= 10 else T.TEXT_SECONDARY),
+                    ft.Row(controls=[ft.Text("Typ:", width=90), dd_t]),
+                    ft.Row(controls=[ft.Text("Częstotliwość:", width=90), pm_f]),
+                    ft.Row(controls=[ft.Text("Q:", width=90), pm_q]),
+                    ft.Row(controls=[ft.Text("Gain:", width=90), pm_g]),
+                ],
+            ),
+            actions=[
+                ft.TextButton("Anuluj", on_click=lambda _: self.page.pop_dialog()),
+                ft.Button("Dodaj", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda e: self.page.run_task(_apply, e)),
+            ],
+        )
+        self.page.show_dialog(dlg)
+
+    def _open_apo_import_dialog(self) -> None:
+        tf = ft.TextField(
+            multiline=True,
+            min_lines=8,
+            max_lines=14,
+            hint_text="Wklej zawartość pliku Equalizer APO (.txt)...",
+            text_size=12,
+            width=540,
+        )
+
+        async def _do_import(_e: Any) -> None:
+            txt = (tf.value or "").strip()
+            if not txt:
+                return
+            self.page.pop_dialog()
+            parsed = apo.parse_apo_text(txt)
+            chs = parsed["channels"]
+            eqs = self._effects_by_type(proto.TYPE_EQ)
+            try:
+                if "L" in chs or "R" in chs:
+                    if "L" in chs:
+                        e_l = next((e for e in eqs if "left" in e["name"].lower()), None)
+                        if e_l:
+                            e_l["state"] = await asyncio.to_thread(self.device.write_eq, e_l["effect_id"], proto.EqState.from_dict(chs["L"]["eq_state"]))
+                    if "R" in chs:
+                        e_r = next((e for e in eqs if "right" in e["name"].lower()), None)
+                        if e_r:
+                            e_r["state"] = await asyncio.to_thread(self.device.write_eq, e_r["effect_id"], proto.EqState.from_dict(chs["R"]["eq_state"]))
+                    self._toast("Wgrano filtry APO dla kanałów Left / Right!")
+                elif self.selected_eq_id is not None:
+                    first = next(iter(chs.values()))
+                    eff = self._find_effect(self.selected_eq_id)
+                    updated = await asyncio.to_thread(self.device.write_eq, self.selected_eq_id, proto.EqState.from_dict(first["eq_state"]))
+                    if eff:
+                        eff["state"] = updated
+                    self._toast(f"Wgrano {first['filter_count']} filtrów APO.")
+                self.eq_draft = None
+                self._render_active_tab()
+                self.page.update()
+            except Exception as exc:
+                self._toast(f"Błąd importu APO: {exc}", T.ACCENT_RED)
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Import Equalizer APO (.txt)"),
+            content=tf,
+            actions=[
+                ft.TextButton("Anuluj", on_click=lambda _: self.page.pop_dialog()),
+                ft.Button("Wgraj do DSP", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda e: self.page.run_task(_do_import, e)),
+            ],
+        )
+        self.page.show_dialog(dlg)
+
+    def _open_smart_split_dialog(self) -> None:
+        tf_l = ft.TextField(label="Filtry APO — Lewy (np. 15–30 filtrów)", multiline=True, min_lines=6, max_lines=10, text_size=11, expand=True)
+        tf_r = ft.TextField(label="Filtry APO — Prawy (np. 15–30 filtrów)", multiline=True, min_lines=6, max_lines=10, text_size=11, expand=True)
+        chk_pg = ft.Checkbox(label="Ustaw Pre Gain + kompensujący Post Gain (stała głośność)", value=True)
+        lbl_status = ft.Text("Wklej filtry L i R (lub jeden wspólny plik w lewym polu) i kliknij Przelicz i wgraj.", size=12, color=T.TEXT_SECONDARY)
+
+        async def _do_split(_e: Any) -> None:
+            tl = (tf_l.value or "").strip()
+            tr = (tf_r.value or "").strip()
+            if not tl and not tr:
+                return
+            if not tr:
+                parsed = apo.parse_apo_text(tl)["channels"]
+                ch_l = parsed.get("L") or next(iter(parsed.values()))
+                ch_r = parsed.get("R") or ch_l
+            else:
+                pl = apo.parse_apo_text(tl)["channels"]
+                pr = apo.parse_apo_text(tr)["channels"]
+                ch_l = pl.get("L") or next(iter(pl.values()))
+                ch_r = pr.get("R") or next(iter(pr.values()))
+
+            lbl_status.value = "Optymalizacja biquadów (Main + Left + Right)..."
+            lbl_status.update()
+
+            flts_l = [proto.EqFilter.from_dict(f) for f in ch_l["all_filters"]]
+            flts_r = [proto.EqFilter.from_dict(f) for f in ch_r["all_filters"]]
+            res = await asyncio.to_thread(
+                eq_opt.optimize_split_lr,
+                flts_l,
+                flts_r,
+                float(ch_l["preamp_db"]),
+                float(ch_r["preamp_db"]),
+            )
+            self.page.pop_dialog()
+
+            eqs = self._effects_by_type(proto.TYPE_EQ)
+            gains = self._effects_by_type(proto.TYPE_GAIN)
+            m_eff = next((e for e in eqs if "main" in e["name"].lower()), None)
+            l_eff = next((e for e in eqs if "left" in e["name"].lower()), None)
+            r_eff = next((e for e in eqs if "right" in e["name"].lower()), None)
+            pre_g = next((g for g in gains if g["name"].lower() == "pre gain"), None)
+            post_g = next((g for g in gains if g["name"].lower() == "post gain"), None)
+
+            if m_eff:
+                m_eff["state"] = await asyncio.to_thread(self.device.write_eq, m_eff["effect_id"], res.main_eq)
+            if l_eff:
+                l_eff["state"] = await asyncio.to_thread(self.device.write_eq, l_eff["effect_id"], res.left_eq)
+            if r_eff:
+                r_eff["state"] = await asyncio.to_thread(self.device.write_eq, r_eff["effect_id"], res.right_eq)
+            if chk_pg.value:
+                if pre_g:
+                    pre_g["state"] = await asyncio.to_thread(self.device.write_gain, pre_g["effect_id"], abs(res.recommended_pre_gain_db) >= 0.05, False, res.recommended_pre_gain_db)
+                if post_g:
+                    comp = min(12.0, max(0.0, -res.recommended_pre_gain_db))
+                    post_g["state"] = await asyncio.to_thread(self.device.write_gain, post_g["effect_id"], comp >= 0.05, False, comp)
+
+            self.eq_draft = None
+            self._render_active_tab()
+            self._toast(f"Wgrano Main+L+R (RMSE L={res.rmse_l_db:.2f} dB, R={res.rmse_r_db:.2f} dB)!")
+            self.page.update()
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Rozłóż >10 filtrów na Main + Left + Right"),
+            content=ft.Container(
+                width=640,
+                content=ft.Column(
+                    tight=True,
+                    spacing=10,
+                    controls=[ft.Row(controls=[tf_l, tf_r], spacing=10), chk_pg, lbl_status],
+                ),
+            ),
+            actions=[
+                ft.TextButton("Anuluj", on_click=lambda _: self.page.pop_dialog()),
+                ft.Button("Przelicz i wgraj do DSP", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda e: self.page.run_task(_do_split, e)),
+            ],
+        )
+        self.page.show_dialog(dlg)
+
+    def _export_combined_apo_dialog(self) -> None:
+        eqs = self._effects_by_type(proto.TYPE_EQ)
+        gains = self._effects_by_type(proto.TYPE_GAIN)
+        l_eff = next((e for e in eqs if "left" in e["name"].lower()), None)
+        r_eff = next((e for e in eqs if "right" in e["name"].lower()), None)
+        m_eff = next((e for e in eqs if "main" in e["name"].lower()), None)
+        txt = apo.export_combined_apo_text(
+            proto.EqState.from_dict(l_eff["state"]) if l_eff else None,
+            proto.EqState.from_dict(r_eff["state"]) if r_eff else None,
+            gains=gains,
+            main_state=proto.EqState.from_dict(m_eff["state"]) if m_eff else None,
+        )
+        out_path = Path.cwd() / "bp1048_LR_gains_apo.txt"
+        try:
+            out_path.write_text(txt, encoding="utf-8")
+            saved_note = f"Zapisano również w: {out_path}"
+        except Exception:
+            saved_note = "Skopiuj poniższy tekst:"
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Eksport Equalizer APO (L + R + Gainy)"),
+            content=ft.Container(
+                width=580,
+                content=ft.Column(
+                    tight=True,
+                    spacing=8,
+                    controls=[
+                        ft.Text(saved_note, size=12, color=T.ACCENT_GREEN),
+                        ft.TextField(value=txt, multiline=True, read_only=True, min_lines=10, max_lines=16, text_size=11),
+                    ],
+                ),
+            ),
+            actions=[ft.Button("Zamknij", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.pop_dialog())],
+        )
+        self.page.show_dialog(dlg)
+
+
+def run_flet_app(web: bool = False, host: str = "127.0.0.1", port: int = 8765) -> int:
+    def _main(page: ft.Page) -> None:
+        Bp1048FletApp(page)
+
+    if web:
+        ft.run(_main, view=ft.AppView.WEB_BROWSER, host=host, port=port)
+    else:
+        ft.run(_main)
+    return 0

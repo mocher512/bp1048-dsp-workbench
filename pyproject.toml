@@ -1,0 +1,35 @@
+[project]
+name = "bp1048-dsp-workbench"
+version = "0.2.0"
+description = "Cross-platform (Windows, Linux, Android) Flet DSP controller for MVSilicon BP1048 / Arylic Up2Stream."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "flet>=1.0.0",
+    "numpy>=1.26.0",
+    "hidapi>=0.14.0; sys_platform != 'android'",
+    "scipy>=1.11.0; sys_platform != 'android'",
+    "pyjnius>=1.6.1; sys_platform == 'android'",
+]
+
+[tool.flet]
+org = "com.mocher512"
+product = "BP1048 DSP Workbench"
+company = "mocher512"
+copyright = "Copyright (c) 2026 mocher512"
+
+[tool.flet.app]
+path = "."
+module = "main"
+
+[tool.flet.android]
+adaptive_icon_background = "#090A0E"
+permissions = [
+    "android.permission.USB_PERMISSION",
+]
+features = [
+    "android.hardware.usb.host",
+]
+
+[tool.flet.android.signing]
+# Configure keystore when signing release APKs

@@ -1,4 +1,4 @@
-"""Cross-platform (Windows + Linux) USB HID transport for MVSilicon / Arylic BP1048."""
+"""Platform-independent BP1048 / MVSilicon DSP controller backed by HidTransport."""
 
 from __future__ import annotations
 
@@ -6,59 +6,26 @@ import threading
 import time
 from typing import Any
 
-import hid
-
 from . import protocol as proto
-
-DEFAULT_VID = 0x8888
-KNOWN_PIDS = (0x1717, 0x1719, 0x171E)
-VENDOR_USAGE_PAGE = 0xFF00
+from .transport import DEFAULT_VID, HidTransport, create_default_transport
 
 
-def list_devices(vid: int = DEFAULT_VID) -> list[dict[str, Any]]:
-    """Return candidate MVSilicon / Arylic vendor HID interfaces."""
-    candidates: list[dict[str, Any]] = []
-    for d in hid.enumerate(vid, 0):
-        # Prefer vendor-defined HID interface (usage_page 0xFF00 or interface_number >= 3)
-        is_vendor_page = d.get("usage_page", 0) == VENDOR_USAGE_PAGE
-        is_known_iface = d.get("interface_number", -1) in (0, 3, 4)
-        if is_vendor_page or is_known_iface:
-            # Skip consumer control (usage_page == 0x0C)
-            if d.get("usage_page", 0) == 0x0C:
-                continue
-            candidates.append(
-                {
-                    "path": d["path"].decode("utf-8", errors="replace")
-                    if isinstance(d["path"], bytes)
-                    else str(d["path"]),
-                    "raw_path": d["path"],
-                    "vendor_id": d["vendor_id"],
-                    "product_id": d["product_id"],
-                    "manufacturer": d.get("manufacturer_string") or "",
-                    "product": d.get("product_string") or "",
-                    "serial": d.get("serial_number") or "",
-                    "interface_number": d.get("interface_number", -1),
-                    "usage_page": d.get("usage_page", 0),
-                    "usage": d.get("usage", 0),
-                }
-            )
-    # Sort so usage_page 0xFF00 and known PIDs come first
-    candidates.sort(
-        key=lambda x: (
-            0 if x["usage_page"] == VENDOR_USAGE_PAGE else 1,
-            0 if x["product_id"] in KNOWN_PIDS else 1,
-            x["interface_number"],
-        )
-    )
-    return candidates
+def list_devices(vid: int = DEFAULT_VID, transport: HidTransport | None = None) -> list[dict[str, Any]]:
+    t = transport or create_default_transport()
+    return [d.to_dict() for d in t.list_devices(vid)]
 
 
 class ArylicDspDevice:
-    """Thread-safe high-level controller for Arylic / MVSilicon BP1048 DSP."""
+    """Thread-safe high-level controller for BP1048 / Arylic DSP (Desktop & Android)."""
 
-    def __init__(self, path: bytes | str | None = None, vid: int = DEFAULT_VID):
+    def __init__(
+        self,
+        path: bytes | str | None = None,
+        vid: int = DEFAULT_VID,
+        transport: HidTransport | None = None,
+    ) -> None:
         self._lock = threading.RLock()
-        self._dev: hid.device | None = None
+        self._transport: HidTransport = transport or create_default_transport()
         self._path = path
         self._vid = vid
         self.device_info: dict[str, Any] = {}
@@ -67,65 +34,48 @@ class ArylicDspDevice:
 
     @property
     def connected(self) -> bool:
-        return self._dev is not None
+        return self._transport.is_open
+
+    def diagnostics(self) -> dict[str, Any]:
+        with self._lock:
+            return self._transport.diagnostics()
 
     def open(self) -> dict[str, Any]:
         with self._lock:
             self.close()
-            devs = list_devices(self._vid)
-            if not devs:
-                raise RuntimeError(
-                    "Nie znaleziono urządzenia Arylic / MVSilicon (VID 0x8888). "
-                    "Sprawdź kabel USB (musi przesyłać dane) oraz uprawnienia udev na Linuxie."
-                )
-            chosen = devs[0]
-            if self._path is not None:
-                target = self._path.encode("utf-8") if isinstance(self._path, str) else self._path
-                for d in devs:
-                    if d["raw_path"] == target or d["path"] == self._path:
-                        chosen = d
-                        break
-
-            dev = hid.device()
-            dev.open_path(chosen["raw_path"])
-            self._dev = dev
-            self.device_info = {k: v for k, v in chosen.items() if k != "raw_path"}
+            desc = self._transport.open(path=self._path, vid=self._vid)
+            self.device_info = desc.to_dict()
             self.discover_catalog()
             return self.device_info
 
     def close(self) -> None:
         with self._lock:
-            if self._dev is not None:
-                try:
-                    self._dev.close()
-                except Exception:
-                    pass
-                self._dev = None
+            self._transport.close()
 
-    def _ensure_open(self) -> hid.device:
-        if self._dev is None:
+    def _ensure_open(self) -> None:
+        if not self._transport.is_open:
             self.open()
-        assert self._dev is not None
-        return self._dev
 
-    def xfer(self, frame: bytes, expect_cmd: int | None = None, delay_s: float = 0.025, retries: int = 3) -> tuple[int, bytes]:
+    def xfer(
+        self,
+        frame: bytes,
+        expect_cmd: int | None = None,
+        delay_s: float = 0.025,
+        retries: int = 3,
+    ) -> tuple[int, bytes]:
         """Send an ACP frame via HID Output Report and read back via HID GET_INPUT_REPORT."""
         with self._lock:
-            dev = self._ensure_open()
-            buf = bytes([0x00]) + frame + bytes(256 - len(frame))
+            self._ensure_open()
             last_err: Exception | None = None
-            for attempt in range(retries):
+            for _attempt in range(retries):
                 try:
-                    written = dev.write(buf)
-                    if written <= 0:
-                        raise IOError(f"HID write returned {written}")
+                    self._transport.write_output_report(frame)
                     time.sleep(delay_s)
-                    raw = bytes(dev.get_input_report(0x00, 257))
+                    raw = self._transport.get_input_report(0x00, 256)
                     parsed = proto.parse_frame(raw)
                     if parsed is None:
-                        # Retry once more after a short wait
                         time.sleep(0.03)
-                        raw = bytes(dev.get_input_report(0x00, 257))
+                        raw = self._transport.get_input_report(0x00, 256)
                         parsed = proto.parse_frame(raw)
                     if parsed is not None:
                         cmd, payload = parsed
@@ -140,13 +90,9 @@ class ArylicDspDevice:
             raise RuntimeError(f"Błąd komunikacji HID po {retries} próbach: {last_err}")
 
     def send_only(self, frame: bytes, delay_s: float = 0.04) -> None:
-        """Send a command that may not return a response (or where we don't need readback)."""
         with self._lock:
-            dev = self._ensure_open()
-            buf = bytes([0x00]) + frame + bytes(256 - len(frame))
-            written = dev.write(buf)
-            if written <= 0:
-                raise IOError(f"HID write returned {written}")
+            self._ensure_open()
+            self._transport.write_output_report(frame)
             time.sleep(delay_s)
 
     def get_system_info(self) -> dict[str, Any]:
@@ -157,7 +103,6 @@ class ArylicDspDevice:
         }
 
     def discover_catalog(self) -> list[proto.CatalogEntry]:
-        """Discover all DSP effects and UI schemas for User/IO blocks."""
         with self._lock:
             _, list_payload = self.xfer(proto.build_catalog_list_frame(), expect_cmd=proto.CMD_CATALOG)
             types = proto.parse_catalog_list(list_payload)
@@ -177,7 +122,6 @@ class ArylicDspDevice:
                         name=clean_name,
                     )
                 )
-                # For user/IO blocks (0x0065 / 0x0066), querying immediately after 0x80 returns 0xF0 schema
                 if etype in proto.USER_EFFECT_TYPES:
                     _, desc_payload = self.xfer(proto.build_query_frame(eff_id), expect_cmd=eff_id)
                     if desc_payload and desc_payload[0] == 0xF0:
@@ -296,14 +240,41 @@ class ArylicDspDevice:
                 self.send_only(proto.build_write_u16_frame(effect_id, int(selector), int(val)), delay_s=0.035)
             return self.read_effect(effect_id)
 
+    def apply_effects_snapshot(self, effects: list[dict[str, Any]]) -> int:
+        """Apply EQ, Gain, Delay, Virtual Bass and User I/O blocks from a preset/backup snapshot."""
+        with self._lock:
+            restored = 0
+            for item in effects:
+                eid = int(item["effect_id"])
+                etype = int(item["effect_type"])
+                st = item.get("state", {})
+                if etype == proto.TYPE_EQ:
+                    self.write_eq(eid, proto.EqState.from_dict(st))
+                    restored += 1
+                elif etype == proto.TYPE_GAIN:
+                    self.write_gain(eid, st.get("enabled", False), False, st.get("gain_db", 0.0))
+                    restored += 1
+                elif etype == proto.TYPE_DELAY:
+                    self.write_delay(eid, st.get("enabled", False), st.get("delay_l_ms", 0), st.get("delay_r_ms", 0), st.get("hq", True))
+                    restored += 1
+                elif etype == proto.TYPE_VIRTUAL_BASS:
+                    self.write_virtual_bass(eid, st.get("enabled", False), st.get("cutoff_hz", 50), st.get("intensity", 30), st.get("enhanced", False))
+                    restored += 1
+                elif etype in proto.USER_EFFECT_TYPES:
+                    pmap = {
+                        int(p["selector"]): (int(p["value"]) if p["type"] != "bool" else (1 if p["value"] else 0))
+                        for p in st.get("params", [])
+                    }
+                    self.write_user_effect(eid, st.get("enabled", True), pmap)
+                    restored += 1
+            return restored
+
     def save_to_flash(self) -> dict[str, Any]:
-        """Persist current DSP and I/O configuration to the device's internal flash."""
         with self._lock:
             frame = proto.build_save_flash_frame()
             try:
                 cmd, payload = self.xfer(frame, expect_cmd=proto.CMD_SAVE_FLASH, delay_s=0.25, retries=2)
                 return {"ok": True, "cmd": f"0x{cmd:02X}", "payload": payload.hex()}
             except Exception:
-                # Some firmware versions do not send a response frame on 0xFD
                 time.sleep(0.3)
                 return {"ok": True, "note": "Wysłano komendę zapisu do Flash (0xFD)."}

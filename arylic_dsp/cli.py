@@ -10,22 +10,20 @@ from pathlib import Path
 from . import apo
 from . import protocol as proto
 from .hid_transport import ArylicDspDevice, list_devices
-from .server import run_server
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="arylic-dsp",
-        description="Cross-platformowy zamiennik ACPWorkbench dla Arylic Up2Stream / MVSilicon BP1048 (Windows & Linux).",
+        prog="bp1048-dsp",
+        description="Cross-platformowy kontroler DSP BP1048 / Arylic Up2Stream (Windows, Linux, Android — Flet).",
     )
     sub = parser.add_subparsers(dest="cmd")
 
-    sub.add_parser("gui", help="Uruchom natywne GUI desktopowe PySide6 (domyślne)")
+    sub.add_parser("gui", help="Uruchom aplikację desktopową Flet (domyślne)")
 
-    p_web = sub.add_parser("web", help="Uruchom lokalne Web GUI w przeglądarce")
+    p_web = sub.add_parser("web", help="Uruchom Flet w trybie przeglądarkowym (backend z dostępem do USB)")
     p_web.add_argument("--host", default="127.0.0.1")
     p_web.add_argument("--port", type=int, default=8765)
-    p_web.add_argument("--no-browser", action="store_true", help="Nie otwieraj automatycznie przeglądarki")
 
     sub.add_parser("devices", help="Wyświetl wykryte urządzenia HID Arylic/MVSilicon")
     sub.add_parser("status", help="Odczytaj i wyświetl aktualny stan DSP oraz trybów I/O")
@@ -56,15 +54,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd is None or args.cmd == "gui":
-        from .gui import run_gui
-        return run_gui()
+        from .flet_app import run_flet_app
+        return run_flet_app(web=False)
 
     if args.cmd == "web":
+        from .flet_app import run_flet_app
         host = getattr(args, "host", "127.0.0.1")
         port = getattr(args, "port", 8765)
-        no_browser = getattr(args, "no_browser", False)
-        run_server(host=host, port=port, open_browser=not no_browser)
-        return 0
+        return run_flet_app(web=True, host=host, port=port)
 
     if args.cmd == "devices":
         devs = list_devices()

@@ -1,25 +1,31 @@
-# BP1048 DSP Workbench (Windows & Linux — PySide6)
+# BP1048 DSP Workbench — Flet Edition (Windows, Linux & Android)
 
-Niezależne, cross-platformowe narzędzie open-source do konfiguracji układów DSP **MVSilicon BP1048 / BP10xx** (m.in. płytki wzmacniaczy **Arylic Up2Stream**, `VID 0x8888 / PID 0x1717`) przez USB HID — działa natywnie na **Windows** i **Linux**.
+Niezależny, cross-platformowy kontroler układów DSP **MVSilicon BP1048 / BP10xx** (m.in. płytki wzmacniaczy **Arylic Up2Stream**, `VID 0x8888 / PID 0x1717`) zbudowany w **Flet** z interfejsem inspirowanym zasadami Apple Design.
 
-## Możliwości
-- **Natywne GUI desktopowe (PySide6 / Qt 6)** na Windows i Linux (z ciemnym motywem i wykresem charakterystyki częstotliwościowej 20 Hz – 20 kHz).
-- **Filtry EQ (10 pasm PEQ) + Gainy w jednej zakładce** — szybki dostęp do `Main EQ`, `Left Channel EQ`, `Right Channel EQ`, `Mono Channel EQ` oraz wszystkich bloków Gain (`Pre Gain`, `Post Gain`, `Source Pregain`) ze zmianą co `0,1 dB` rolką myszy oraz przyciskami `+` / `-`.
-- **Import i eksport Equalizer APO (`.txt`)** — kompatybilny z **REW (Room EQ Wizard)**, **AutoEQ** i **Equalizer APO**, w tym **eksport obu kanałów (L + R) oraz Gainów w jednym pliku `.txt`**.
-- **Optymalizator `Rozłóż >10 filtrów (Main + L + R)`** — bierze np. 15–30 filtrów dla kanału lewego i prawego, wydziela część wspólną do `Main EQ` (10 pasm) i dopasowuje różnice w `Left` i `Right EQ` (po 10 pasm = efektywnie do 20 pasm/kanał) z wykresem porównawczym oraz automatycznym `Pre Gain` i kompensującym `Post Gain`.
-- **Presety DSP (własne w `presets/`) oraz 10 wbudowanych presetów EQ** (`Flat`, `Bass Boost`, `Loudness`, `Vocal`, `Pop`, `Rock`, `Jazz`, `Classic`, `Subwoofer LPF 80/110 Hz`).
-- **Tryby pracy dodatków i złączy I/O** — dynamicznie odczytywane z urządzenia, m.in. przełączanie **`PIN: SPDIF`** (**Wejście optyczne `SPDIF IN`** vs **Wyjście optyczne `SPDIF OUT`**), **`Output Mode`**, **`PIN: GPIO1`** i **`PIN: KEY`**.
-- **Zapis na żywo (RAM)**, **zapis trwały do pamięci Flash (`0xFD`)** oraz **pełny Backup / Restore JSON**.
+> Ta gałąź (`flet-migration`) zastępuje wcześniejsze dwa frontendy (PySide6 + osobne Web UI) jednym wspólnym, responsywnym interfejsem **Flet** dla **Windows, Linux i Android (USB-C / OTG)**.
 
-## Uruchomienie na Windows
-Kliknij dwukrotnie `start-windows.bat` albo uruchom w terminalu:
+## Architektura
+- **Wspólny rdzeń DSP (`arylic_dsp/`):** `protocol.py`, `optimizer.py` (z fallbackiem pure-NumPy dla Androida bez SciPy), `apo.py`, `presets.py`, `cli.py`.
+- **Izolowana warstwa transportu (`arylic_dsp/transport/`):**
+  - `desktop_hid.py` — **Windows & Linux** przez `hidapi` (bezpośredni USB HID),
+  - `android_usb.py` — **Android (bez roota, bez ADB)** przez Android USB Host API (`pyjnius`, HID `SET_REPORT` / `GET_REPORT` Control Transfers),
+  - `base.py` — wspólny kontrakt `HidTransport`.
+- **Jeden wspólny interfejs Flet (`arylic_dsp/flet_app/`):**
+  - responsywny layout Desktop (wykres PEQ po lewej + tabela 10 filtrów po prawej, pasek Gainów u góry) i Mobile/Android (dolny `NavigationBar` + układ pionowy),
+  - interaktywny wykres PEQ na `flet.canvas.Canvas` z **przeciąganiem punktów filtrów 1:1** oraz nakładką **sumy `Main + kanał`**,
+  - zakładka **Diagnostyka USB** (wykryte urządzenia, interfejsy, odwracalny test zapisu/odczytu, ponowne łączenie — gotowe pod weryfikację USB OTG na Androidzie).
+
+## Uruchomienie (Windows & Linux)
+### Windows
 ```powershell
+.\start-windows.bat
+# lub bezpośrednio:
 .\.venv\Scripts\python.exe run.py
 ```
 
-## Uruchomienie na Linux
+### Linux
 ```bash
-git clone https://github.com/mocher512/bp1048-dsp-workbench.git
+git clone -b flet-migration https://github.com/mocher512/bp1048-dsp-workbench.git
 cd bp1048-dsp-workbench
 chmod +x linux/install-linux.sh
 ./linux/install-linux.sh
@@ -27,30 +33,28 @@ chmod +x linux/install-linux.sh
 ```
 *(Na Debian/Ubuntu: `sudo apt install python3-venv libhidapi-dev libudev-dev`)*
 
-## Przykłady użycia z linii poleceń (CLI)
+## Budowanie paczek (Windows, Linux, Android APK)
+Wymaga narzędzi Flutter / Android SDK (Flet pobiera Fluttera automatycznie przy pierwszym `flet build`):
+
 ```bash
-# Uruchomienie GUI PySide6 (domyślne) lub wersji webowej
-python run.py
-python run.py web
+# Android APK (standalone, USB-C OTG)
+flet build apk
 
-# Status urządzenia, filtrów EQ i trybów I/O
-python run.py status
+# Windows standalone
+flet build windows
 
-# Eksport obu kanałów (L + R) i Gainów w jednym pliku Equalizer APO
-python run.py export-apo --both -o bp1048_LR_gains.txt
-
-# Import pliku Equalizer APO (.txt)
-python run.py import-apo korekcja_LR.txt --save
-
-# Przełączenie pinu optycznego SPDIF (wejście vs wyjście)
-python run.py set-spdif in --save
-python run.py set-spdif out --save
+# Linux standalone
+flet build linux
 ```
 
-## Podziękowania (Credits)
-- Dokumentacja i referencja protokołu USB HID układów MVSilicon BP1048: [CobbyCode/bp10-dsp-controller](https://github.com/CobbyCode/bp10-dsp-controller) (MIT License).
+## Testy regresyjne
+```bash
+python -m unittest discover -s tests -v
+```
 
-## Licencja i zastrzeżenia (Disclaimer)
-Projekt udostępniany na licencji **MIT** — szczegóły w pliku [LICENSE](LICENSE).
+## Podziękowania i licencja
+- Referencja protokołu BP1048: [CobbyCode/bp10-dsp-controller](https://github.com/CobbyCode/bp10-dsp-controller) (MIT License).
+- Inspiracja UX: Apple Fluid Interfaces / Emil Kowalski `apple-design`.
+- Licencja: **MIT** ([LICENSE](LICENSE)).
 
-> **Disclaimer:** Nieoficjalny, niezależny projekt open-source. Nie jest powiązany, sponsorowany ani zatwierdzony przez firmy **MVSilicon**, **Arylic**, **Rakoit** ani **Sonarworks**. Wszystkie nazwy handlowe i znaki towarowe należą do ich odpowiednich właścicieli.
+> **Disclaimer:** Nieoficjalny, niezależny projekt open-source. Nie jest powiązany z firmami **MVSilicon**, **Arylic**, **Rakoit** ani **Sonarworks**.
