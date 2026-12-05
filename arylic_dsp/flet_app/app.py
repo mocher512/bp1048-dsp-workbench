@@ -196,6 +196,7 @@ class Bp1048FletApp:
                             ft.Button("Wczytaj", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.run_task(self._async_load_preset)),
                             ft.OutlinedButton("Zapisz", on_click=lambda _: self._open_save_preset_dialog()),
                             ft.IconButton(ft.Icons.REFRESH_ROUNDED, tooltip="Odśwież DSP", on_click=lambda _: self.page.run_task(self._async_load_state)),
+                            ft.Button("Zastosuj EQ (RAM)", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda _: self.page.run_task(self._async_apply_eq)),
                             ft.Button("Zapisz Flash", bgcolor=T.ACCENT_AMBER, color="#111318", on_click=lambda _: self._confirm_save_flash()),
                         ],
                     ),
@@ -258,11 +259,27 @@ class Bp1048FletApp:
     def _on_mobile_nav_change(self, e: Any) -> None:
         self._switch_tab(int(e.control.selected_index))
 
+    def _compute_chart_size(self) -> tuple[float, float]:
+        mobile = self._is_mobile()
+        page_w = float(self.page.width or 1320)
+        page_h = float(self.page.height or 820)
+        if mobile:
+            return max(300.0, min(720.0, page_w - 48.0)), 250.0
+        chart_w = max(420.0, min(860.0, page_w - 585.0))
+        chart_h = max(260.0, min(460.0, page_h - 320.0))
+        return chart_w, chart_h
+
     def _on_resize(self, _e: Any) -> None:
-        self.mobile_nav.visible = self._is_mobile()
+        was_mobile = self.mobile_nav.visible
+        now_mobile = self._is_mobile()
+        self.mobile_nav.visible = now_mobile
         self._rebuild_nav_pills()
-        if self.full_state:
-            self._render_active_tab()
+        if was_mobile != now_mobile:
+            if self.full_state:
+                self._render_active_tab()
+        elif self.active_tab == 0 and hasattr(self, "peq_chart") and self.full_state:
+            cw, ch = self._compute_chart_size()
+            self.peq_chart.resize(cw, ch)
         self.page.update()
 
     # -----------------------------------------------------------------------
@@ -283,8 +300,10 @@ class Bp1048FletApp:
 
     async def _async_load_state(self) -> None:
         self.conn_dot.bgcolor = T.ACCENT_AMBER
-        self.lbl_device.value = "Odczytywanie stanu DSP..."
-        self.page.update()
+        try:
+            self.conn_dot.update()
+        except Exception:
+            pass
         try:
             def _read() -> dict[str, Any]:
                 if not self.device.connected:
@@ -446,11 +465,9 @@ class Bp1048FletApp:
             self.eq_draft = copy.deepcopy(current["state"])
             self.eq_draft["_eid"] = self.selected_eq_id
 
-        # 3. Chart (LEFT)
+        # 3. Chart (LEFT) — single compact control row above chart + bounded chart size
         mobile = self._is_mobile()
-        page_w = float(self.page.width or 1320)
-        chart_w = max(320.0, page_w - 48.0) if mobile else max(460.0, page_w - 570.0)
-        chart_h = 260.0 if mobile else max(360.0, float(self.page.height or 820) - 340.0)
+        chart_w, chart_h = self._compute_chart_size()
 
         self._filter_setters.clear()
         self.peq_chart = PeqCanvasChart(
@@ -461,7 +478,8 @@ class Bp1048FletApp:
         self._update_chart_data()
 
         chk_eq_en = ft.Checkbox(
-            label="Blok EQ aktywny",
+            label="EQ aktywny",
+            label_style=ft.TextStyle(size=12, weight=ft.FontWeight.W_600),
             value=bool(self.eq_draft["enabled"]) if self.eq_draft else False,
             on_change=lambda e: self._set_eq_header("enabled", bool(e.control.value)),
         )
@@ -473,48 +491,46 @@ class Bp1048FletApp:
             step=0.01,
             decimals=2,
             suffix=" dB",
-            width=68,
+            width=64,
             on_change=lambda v: self._set_eq_header("pre_gain_db", float(v)),
         )
         chk_sum = ft.Checkbox(
-            label="Suma z Main EQ",
+            label="Suma z Main",
+            label_style=ft.TextStyle(size=12),
             value=self.show_main_sum,
             on_change=lambda e: self._toggle_show_sum(bool(e.control.value)),
         )
 
         chart_card = T.card(
+            padding=10,
             expand=not mobile,
             content=ft.Column(
                 spacing=8,
+                tight=True,
                 controls=[
                     ft.Row(
-                        wrap=True,
-                        spacing=10,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        controls=[chk_eq_en, ft.Text("PreGain:", size=12, color=T.TEXT_SECONDARY), pm_pregain, chk_sum],
-                    ),
-                    self.peq_chart.control,
-                    ft.Row(
-                        wrap=True,
+                        wrap=mobile,
                         spacing=8,
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
                             ft.Row(
                                 spacing=6,
                                 tight=True,
-                                controls=[
-                                    ft.OutlinedButton("Kopiuj L ↔ R", on_click=lambda _: self.page.run_task(self._async_copy_lr)),
-                                    ft.OutlinedButton("Wyzeruj EQ", on_click=lambda _: self._reset_eq()),
-                                ],
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[chk_eq_en, ft.Text("PreGain:", size=12, color=T.TEXT_SECONDARY), pm_pregain, chk_sum],
                             ),
-                            ft.Button(
-                                "Zastosuj EQ do DSP (RAM)",
-                                bgcolor=T.ACCENT_GREEN,
-                                color="#09120B",
-                                on_click=lambda _: self.page.run_task(self._async_apply_eq),
+                            ft.Row(
+                                spacing=6,
+                                tight=True,
+                                controls=[
+                                    ft.OutlinedButton("Kopiuj L↔R", on_click=lambda _: self.page.run_task(self._async_copy_lr)),
+                                    ft.OutlinedButton("Wyzeruj", on_click=lambda _: self._reset_eq()),
+                                ],
                             ),
                         ],
                     ),
+                    self.peq_chart.control,
                 ],
             ),
         )
