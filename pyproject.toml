@@ -7,9 +7,12 @@ requires-python = ">=3.10"
 dependencies = [
     "flet>=1.0.0",
     "numpy>=1.26.0",
-    "hidapi>=0.14.0; sys_platform != 'android'",
-    "scipy>=1.11.0; sys_platform != 'android'",
-    "pyjnius>=1.6.1; sys_platform == 'android'",
+]
+
+[project.optional-dependencies]
+desktop = [
+    "hidapi>=0.14.0",
+    "scipy>=1.11.0",
 ]
 
 [tool.flet]
@@ -24,6 +27,9 @@ module = "main"
 
 [tool.flet.android]
 adaptive_icon_background = "#090A0E"
+dependencies = [
+    "pyjnius>=1.6.1",
+]
 permissions = [
     "android.permission.USB_PERMISSION",
 ]
@@ -31,5 +37,14 @@ features = [
     "android.hardware.usb.host",
 ]
 
-[tool.flet.android.signing]
-# Configure keystore when signing release APKs
+[tool.flet.windows]
+dependencies = [
+    "hidapi>=0.14.0",
+    "scipy>=1.11.0",
+]
+
+[tool.flet.linux]
+dependencies = [
+    "hidapi>=0.14.0",
+    "scipy>=1.11.0",
+]
