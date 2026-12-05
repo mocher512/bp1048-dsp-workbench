@@ -1,0 +1,382 @@
+"""Acoustic Room Correction engine (Log-Sine Sweep + FFT deconvolution + auto-PEQ) for Desktop & Android."""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from . import optimizer as eq_opt
+from .transport import is_android
+
+SAMPLE_RATE = 48000
+SWEEP_F1 = 20.0
+SWEEP_F2 = 20000.0
+
+
+def generate_log_sweep(
+    duration_s: float = 4.0,
+    fs: int = SAMPLE_RATE,
+    f1: float = SWEEP_F1,
+    f2: float = SWEEP_F2,
+    amplitude: float = 0.35,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generate a logarithmic sine sweep and its Farina inverse filter."""
+    n = int(round(duration_s * fs))
+    t = np.arange(n, dtype=np.float64) / fs
+    k = duration_s / math.log(f2 / f1)
+    phase = 2.0 * math.pi * f1 * k * (np.exp(t / k) - 1.0)
+    sweep = np.sin(phase) * amplitude
+
+    # Fade in/out (30 ms) to avoid clicks
+    fade_n = min(int(0.03 * fs), n // 10)
+    if fade_n > 0:
+        win = 0.5 * (1.0 - np.cos(np.pi * np.arange(fade_n) / fade_n))
+        sweep[:fade_n] *= win
+        sweep[-fade_n:] *= win[::-1]
+
+    # Farina inverse filter: time-reversed sweep with -6 dB/octave amplitude weighting
+    decay = np.exp(-t / k)
+    inv_filter = sweep[::-1] * decay
+    return sweep.astype(np.float32), inv_filter.astype(np.float32)
+
+
+def parse_mic_cal_text(text: str) -> tuple[np.ndarray, np.ndarray]:
+    """Parse REW/UMIK/ECM8000 .cal / .txt calibration file (freq_hz, db)."""
+    freqs: list[float] = []
+    dbs: list[float] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("*", "#", ";")):
+            continue
+        parts = line.replace(",", " ").split()
+        if len(parts) < 2:
+            continue
+        try:
+            f = float(parts[0])
+            db = float(parts[1])
+            if 5.0 <= f <= 30000.0:
+                freqs.append(f)
+                dbs.append(db)
+        except ValueError:
+            continue
+    if len(freqs) < 2:
+        raise ValueError("Plik kalibracyjny mikrofonu nie zawiera poprawnych par (Hz, dB).")
+    order = np.argsort(freqs)
+    return np.array(freqs)[order], np.array(dbs)[order]
+
+
+def smooth_log_fractional_octave(
+    freqs: np.ndarray,
+    mag_db: np.ndarray,
+    eval_freqs: np.ndarray,
+    fraction: float = 6.0,
+) -> np.ndarray:
+    """1/N-octave psychoacoustic smoothing on a logarithmic grid."""
+    half_factor = 2.0 ** (1.0 / (2.0 * fraction))
+    out = np.zeros_like(eval_freqs, dtype=np.float64)
+    for i, fc in enumerate(eval_freqs):
+        mask = (freqs >= fc / half_factor) & (freqs <= fc * half_factor)
+        if np.any(mask):
+            out[i] = float(np.mean(mag_db[mask]))
+        else:
+            out[i] = float(np.interp(fc, freqs, mag_db))
+    return out
+
+
+def analyze_sweep_recording(
+    recorded: np.ndarray,
+    inv_filter: np.ndarray,
+    fs: int = SAMPLE_RATE,
+    mic_cal: tuple[np.ndarray, np.ndarray] | None = None,
+    eval_freqs: np.ndarray = eq_opt.DEFAULT_FREQS,
+) -> np.ndarray:
+    """Deconvolve recorded sweep to obtain smoothed room frequency response (dB, normalized around 1 kHz)."""
+    rec = np.asarray(recorded, dtype=np.float64).ravel()
+    inv = np.asarray(inv_filter, dtype=np.float64).ravel()
+    n_fft = 1 << int(math.ceil(math.log2(len(rec) + len(inv))))
+    ir = np.fft.irfft(np.fft.rfft(rec, n_fft) * np.fft.rfft(inv, n_fft), n_fft)
+
+    # Window around main impulse peak (-5 ms .. +250 ms) to reject late room noise
+    peak_idx = int(np.argmax(np.abs(ir)))
+    start = max(0, peak_idx - int(0.005 * fs))
+    end = min(len(ir), peak_idx + int(0.250 * fs))
+    ir_win = ir[start:end]
+
+    spec_n = 1 << max(13, int(math.ceil(math.log2(len(ir_win)))))
+    spec = np.abs(np.fft.rfft(ir_win, spec_n))
+    spec_freqs = np.fft.rfftfreq(spec_n, 1.0 / fs)
+    mag_db = 20.0 * np.log10(np.maximum(1e-12, spec))
+
+    smoothed = smooth_log_fractional_octave(spec_freqs, mag_db, eval_freqs, fraction=6.0)
+
+    # Subtract microphone calibration curve if provided
+    if mic_cal is not None:
+        cal_f, cal_db = mic_cal
+        cal_interp = np.interp(np.log10(eval_freqs), np.log10(cal_f), cal_db)
+        smoothed = smoothed - cal_interp
+
+    # Normalize so average level in 400 Hz – 2000 Hz = 0 dB
+    mid_mask = (eval_freqs >= 400.0) & (eval_freqs <= 2000.0)
+    ref_level = float(np.median(smoothed[mid_mask])) if np.any(mid_mask) else float(np.median(smoothed))
+    return smoothed - ref_level
+
+
+def compute_correction_target(
+    measured_db: np.ndarray,
+    freqs: np.ndarray = eq_opt.DEFAULT_FREQS,
+    target_mode: str = "flat",
+    min_corr_hz: float = 40.0,
+    max_corr_hz: float = 16000.0,
+    max_boost_db: float = 8.0,
+    max_cut_db: float = 15.0,
+) -> np.ndarray:
+    """Invert measured room response against a target curve with safe boost/cut limits."""
+    desired = np.zeros_like(freqs, dtype=np.float64)
+    if target_mode == "harman":
+        desired += eq_opt.biquad_response_db_vec("LS", 105.0, 0.707, 2.5, freqs)
+        desired += eq_opt.biquad_response_db_vec("HS", 10000.0, 0.707, -1.5, freqs)
+    elif target_mode == "warm":
+        desired += eq_opt.biquad_response_db_vec("LS", 110.0, 0.707, 3.0, freqs)
+        desired += eq_opt.biquad_response_db_vec("HS", 8000.0, 0.707, -3.0, freqs)
+
+    corr = desired - measured_db
+    corr = np.clip(corr, -max_cut_db, max_boost_db)
+
+    # Smoothly roll off correction outside [min_corr_hz, max_corr_hz]
+    lo_taper = np.clip((freqs - min_corr_hz * 0.75) / max(1.0, min_corr_hz * 0.35), 0.0, 1.0)
+    hi_taper = np.clip((max_corr_hz * 1.2 - freqs) / max(1.0, max_corr_hz * 0.25), 0.0, 1.0)
+    return corr * lo_taper * hi_taper
+
+
+# ---------------------------------------------------------------------------
+# Audio I/O Backends (Desktop via sounddevice, Android via AudioTrack/AudioRecord)
+# ---------------------------------------------------------------------------
+
+def list_audio_devices() -> dict[str, list[dict[str, Any]]]:
+    """List available audio input/output devices on Desktop (or built-in on Android)."""
+    if is_android():
+        return {
+            "inputs": [{"id": 0, "name": "Mikrofon telefonu (Android UNPROCESSED)"}],
+            "outputs": [{"id": 0, "name": "Wyjście systemowe / USB Audio (Arylic OTG)"}],
+        }
+    try:
+        import sounddevice as sd
+    except ImportError:
+        return {"inputs": [], "outputs": [], "error": "Zainstaluj 'sounddevice' (pip install sounddevice) na PC."}
+
+    inputs: list[dict[str, Any]] = []
+    outputs: list[dict[str, Any]] = []
+    for idx, dev in enumerate(sd.query_devices()):
+        if dev["max_input_channels"] > 0:
+            inputs.append({"id": idx, "name": f"[{idx}] {dev['name']}"})
+        if dev["max_output_channels"] > 0:
+            outputs.append({"id": idx, "name": f"[{idx}] {dev['name']}"})
+    return {"inputs": inputs, "outputs": outputs}
+
+
+def play_and_record_sweep(
+    channel: str = "L",
+    input_device: int | None = None,
+    output_device: int | None = None,
+    duration_s: float = 4.0,
+    fs: int = SAMPLE_RATE,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Play log sweep on L, R, or LR and simultaneously record microphone audio."""
+    sweep, inv_filter = generate_log_sweep(duration_s=duration_s, fs=fs)
+    pad_n = int(0.45 * fs)  # tail for room reverb
+    total_n = len(sweep) + pad_n
+
+    stereo_out = np.zeros((total_n, 2), dtype=np.float32)
+    ch_u = channel.upper()
+    if ch_u in ("L", "LEFT", "LR", "BOTH"):
+        stereo_out[: len(sweep), 0] = sweep
+    if ch_u in ("R", "RIGHT", "LR", "BOTH"):
+        stereo_out[: len(sweep), 1] = sweep
+
+    if is_android():
+        recorded = _android_play_record(stereo_out, fs)
+        return recorded, inv_filter
+
+    import sounddevice as sd
+
+    rec = sd.playrec(
+        stereo_out,
+        samplerate=fs,
+        channels=1,
+        dtype="float32",
+        device=(input_device, output_device),
+        blocking=True,
+    )
+    return rec[:, 0], inv_filter
+
+
+def _android_play_record(stereo_out: np.ndarray, fs: int) -> np.ndarray:
+    """Simultaneous AudioTrack playback + AudioRecord capture on Android via PyJNIus."""
+    import threading
+    from jnius import autoclass
+
+    AudioFormat = autoclass("android.media.AudioFormat")
+    AudioManager = autoclass("android.media.AudioManager")
+    AudioRecord = autoclass("android.media.AudioRecord")
+    AudioTrack = autoclass("android.media.AudioTrack")
+    MediaRecorderAudioSource = autoclass("android.media.MediaRecorder$AudioSource")
+
+    pcm_out = np.clip(stereo_out * 32767.0, -32768, 32767).astype(np.int16).ravel()
+    out_bytes = pcm_out.tobytes()
+    total_frames = stereo_out.shape[0]
+
+    min_rec = int(
+        AudioRecord.getMinBufferSize(
+            fs, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+        )
+    )
+    rec_buf_bytes = max(min_rec * 2, 16384)
+
+    # Prefer UNPROCESSED (9) to bypass phone AGC/NR; fallback to MIC (1)
+    recorder = None
+    for src in (9, MediaRecorderAudioSource.MIC):
+        try:
+            r = AudioRecord(
+                src, fs, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, rec_buf_bytes
+            )
+            if int(r.getState()) == AudioRecord.STATE_INITIALIZED:
+                recorder = r
+                break
+            r.release()
+        except Exception:
+            continue
+    if recorder is None:
+        raise RuntimeError("Nie udało się otworzyć mikrofonu Androida (sprawdź uprawnienie RECORD_AUDIO).")
+
+    min_play = int(
+        AudioTrack.getMinBufferSize(
+            fs, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
+        )
+    )
+    track = AudioTrack(
+        AudioManager.STREAM_MUSIC,
+        fs,
+        AudioFormat.CHANNEL_OUT_STEREO,
+        AudioFormat.ENCODING_PCM_16BIT,
+        max(min_play * 2, 16384),
+        AudioTrack.MODE_STREAM,
+    )
+
+    chunks: list[bytes] = []
+    rec_err: list[Exception] = []
+
+    def _rec_worker() -> None:
+        try:
+            chunk_len = 4096
+            target_bytes = total_frames * 2
+            got = 0
+            recorder.startRecording()
+            while got < target_bytes:
+                buf = bytearray(chunk_len)
+                n = int(recorder.read(buf, 0, chunk_len))
+                if n > 0:
+                    chunks.append(bytes(buf[:n]))
+                    got += n
+                else:
+                    time.sleep(0.005)
+        except Exception as exc:
+            rec_err.append(exc)
+        finally:
+            try:
+                recorder.stop()
+                recorder.release()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_rec_worker, daemon=True)
+    t.start()
+    time.sleep(0.08)
+
+    try:
+        track.play()
+        step = 8192
+        for pos in range(0, len(out_bytes), step):
+            seg = bytearray(out_bytes[pos : pos + step])
+            track.write(seg, 0, len(seg))
+    finally:
+        try:
+            track.stop()
+            track.release()
+        except Exception:
+            pass
+
+    t.join(timeout=6.0)
+    if rec_err:
+        raise rec_err[0]
+    raw = b"".join(chunks)
+    samples = np.frombuffer(raw[: (len(raw) // 2) * 2], dtype=np.int16).astype(np.float32) / 32768.0
+    return samples
+
+
+@dataclass
+class RoomCalibrationResult:
+    measured_l: list[float]
+    measured_r: list[float]
+    target_corr_l: list[float]
+    target_corr_r: list[float]
+    opt_result: eq_opt.SplitOptimizationResult
+
+
+def calibrate_from_measurements(
+    measured_l: np.ndarray,
+    measured_r: np.ndarray,
+    target_mode: str = "flat",
+    min_corr_hz: float = 40.0,
+    max_corr_hz: float = 16000.0,
+    max_boost_db: float = 8.0,
+) -> RoomCalibrationResult:
+    """Compute optimal Main(10) + Left(10) + Right(10) DSP filters from measured L and R curves."""
+    freqs = eq_opt.DEFAULT_FREQS
+    corr_l = compute_correction_target(
+        measured_l, freqs, target_mode=target_mode, min_corr_hz=min_corr_hz, max_corr_hz=max_corr_hz, max_boost_db=max_boost_db
+    )
+    corr_r = compute_correction_target(
+        measured_r, freqs, target_mode=target_mode, min_corr_hz=min_corr_hz, max_corr_hz=max_corr_hz, max_boost_db=max_boost_db
+    )
+
+    common = 0.5 * (corr_l + corr_r)
+    main_eq, main_c = eq_opt.fit_peq_bank(common, freqs, max_bands=10, min_freq=min_corr_hz, max_freq=max_corr_hz)
+    left_eq, left_c = eq_opt.fit_peq_bank(corr_l - main_c, freqs, max_bands=10, min_freq=min_corr_hz, max_freq=max_corr_hz)
+    right_eq, right_c = eq_opt.fit_peq_bank(corr_r - main_c, freqs, max_bands=10, min_freq=min_corr_hz, max_freq=max_corr_hz)
+
+    fit_l = main_c + left_c
+    fit_r = main_c + right_c
+    err_l = fit_l - corr_l
+    err_r = fit_r - corr_r
+    peak_boost = float(max(0.0, np.max(fit_l), np.max(fit_r)))
+    rec_pre = round(-(peak_boost + 0.5), 2) if peak_boost > 0.1 else 0.0
+
+    opt_res = eq_opt.SplitOptimizationResult(
+        main_eq=main_eq,
+        left_eq=left_eq,
+        right_eq=right_eq,
+        recommended_pre_gain_db=rec_pre,
+        freqs=freqs.tolist(),
+        target_l=corr_l.tolist(),
+        target_r=corr_r.tolist(),
+        main_curve=main_c.tolist(),
+        fit_l=fit_l.tolist(),
+        fit_r=fit_r.tolist(),
+        rmse_l_db=float(np.sqrt(np.mean(err_l ** 2))),
+        max_err_l_db=float(np.max(np.abs(err_l))),
+        rmse_r_db=float(np.sqrt(np.mean(err_r ** 2))),
+        max_err_r_db=float(np.max(np.abs(err_r))),
+        input_count_l=10,
+        input_count_r=10,
+    )
+    return RoomCalibrationResult(
+        measured_l=measured_l.tolist(),
+        measured_r=measured_r.tolist(),
+        target_corr_l=corr_l.tolist(),
+        target_corr_r=corr_r.tolist(),
+        opt_result=opt_res,
+    )

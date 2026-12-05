@@ -2,4 +2,5 @@ flet>=1.0.0
 numpy>=1.26.0
 hidapi>=0.14.0; sys_platform != 'android'
 scipy>=1.11.0; sys_platform != 'android'
+sounddevice>=0.4.6; sys_platform != 'android'
 pyjnius>=1.6.1; sys_platform == 'android'

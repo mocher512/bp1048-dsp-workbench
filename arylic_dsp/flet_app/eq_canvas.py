@@ -148,18 +148,33 @@ class PeqCanvasChart:
         frac = max(0.0, min(1.0, (y - self._pad_t) / ph))
         return round(DB_MAX - frac * (DB_MAX - DB_MIN), 2)
 
+    @staticmethod
+    def _event_xy(e: Any) -> tuple[float, float] | None:
+        pos = getattr(e, "local_position", None)
+        if pos is not None:
+            return float(pos.x), float(pos.y)
+        lx = getattr(e, "local_x", None)
+        ly = getattr(e, "local_y", None)
+        if lx is not None and ly is not None:
+            return float(lx), float(ly)
+        return None
+
     def _handle_pan_start(self, e: ft.DragStartEvent) -> None:
         if not self._state:
             return
+        xy = self._event_xy(e)
+        if xy is None:
+            return
+        ex, ey = xy
         pre = float(self._state.get("pre_gain_db", 0.0))
         best_idx: int | None = None
-        best_dist = 24.0  # generous touch hit radius (Apple HIG)
+        best_dist = 26.0  # generous touch hit radius (Apple HIG)
         for idx, flt in enumerate(self._state.get("filters", [])):
             if not flt.get("enabled"):
                 continue
             fx = self._x_of(float(flt.get("freq_hz", 1000)))
             fy = self._y_of(float(flt.get("gain_db", 0.0)) + pre)
-            dist = math.hypot(e.local_x - fx, e.local_y - fy)
+            dist = math.hypot(ex - fx, ey - fy)
             if dist < best_dist:
                 best_dist = dist
                 best_idx = idx
@@ -168,10 +183,14 @@ class PeqCanvasChart:
     def _handle_pan_update(self, e: ft.DragUpdateEvent) -> None:
         if self._drag_idx is None or not self._state:
             return
+        xy = self._event_xy(e)
+        if xy is None:
+            return
+        ex, ey = xy
         flt = self._state["filters"][self._drag_idx]
         pre = float(self._state.get("pre_gain_db", 0.0))
-        new_freq = self._freq_of_x(e.local_x)
-        new_gain = max(-24.0, min(24.0, round(self._db_of_y(e.local_y) - pre, 2)))
+        new_freq = self._freq_of_x(ex)
+        new_gain = max(-24.0, min(24.0, round(self._db_of_y(ey) - pre, 2)))
         flt["freq_hz"] = new_freq
         if flt.get("type") not in ("LP", "HP", "BP", "NH"):
             flt["gain_db"] = new_gain

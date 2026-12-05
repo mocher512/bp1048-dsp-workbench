@@ -32,6 +32,7 @@ dependencies = [
 ]
 permissions = [
     "android.permission.USB_PERMISSION",
+    "android.permission.RECORD_AUDIO",
 ]
 features = [
     "android.hardware.usb.host",

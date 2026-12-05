@@ -14,6 +14,7 @@ from .. import apo
 from .. import optimizer as eq_opt
 from .. import presets as preset_mgr
 from .. import protocol as proto
+from .. import room_correction as rc
 from ..hid_transport import ArylicDspDevice
 from . import theme as T
 from .eq_canvas import PeqCanvasChart
@@ -113,6 +114,13 @@ class Bp1048FletApp:
         self.show_main_sum: bool = True
         self._gain_tasks: dict[int, asyncio.Task[Any]] = {}
         self._filter_setters: dict[int, tuple[Callable[[Any], None], Callable[[Any], None]]] = {}
+        self._rc_meas_l: Any = None
+        self._rc_meas_r: Any = None
+        self._rc_mic_cal: tuple[Any, Any] | None = None
+        self._rc_in_dev: int | None = None
+        self._rc_out_dev: int | None = None
+        self._rc_target_mode: str = "flat"
+        self._rc_status_text: str = "Podłącz mikrofon (interfejs audio na PC lub mikrofon telefonu) i zmierz kanał Lewy oraz Prawy."
 
         self._setup_page()
         self._build_shell()
@@ -160,11 +168,91 @@ class Bp1048FletApp:
         self.nav_pills_row = ft.Row(spacing=6, tight=True)
         self._rebuild_nav_pills()
 
-        topbar = ft.Container(
+        self.topbar_host = ft.Container(
             bgcolor=T.BG_SURFACE,
             border=ft.Border.only(bottom=ft.BorderSide(1, T.BORDER_SUBTLE)),
-            padding=ft.Padding.symmetric(horizontal=16, vertical=10),
-            content=ft.Row(
+            padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+        )
+        self._rebuild_topbar()
+
+        self.body_host = ft.Container(expand=True, padding=ft.Padding.symmetric(horizontal=10, vertical=8))
+
+        self.mobile_nav = ft.NavigationBar(
+            visible=self._is_mobile(),
+            bgcolor=T.BG_SURFACE,
+            indicator_color="#330A84FF",
+            selected_index=0,
+            on_change=self._on_mobile_nav_change,
+            destinations=[
+                ft.NavigationBarDestination(icon=ft.Icons.EQUALIZER_ROUNDED, label="EQ"),
+                ft.NavigationBarDestination(icon=ft.Icons.MIC_ROUNDED, label="Pomiar"),
+                ft.NavigationBarDestination(icon=ft.Icons.SETTINGS_INPUT_COMPONENT_ROUNDED, label="SPDIF"),
+                ft.NavigationBarDestination(icon=ft.Icons.TUNE_ROUNDED, label="Efekty"),
+                ft.NavigationBarDestination(icon=ft.Icons.USB_ROUNDED, label="USB"),
+            ],
+        )
+
+        self.page.navigation_bar = self.mobile_nav
+        self.page.add(
+            ft.SafeArea(
+                expand=True,
+                content=ft.Column(controls=[self.topbar_host, self.body_host], expand=True, spacing=0),
+            )
+        )
+
+    def _rebuild_topbar(self) -> None:
+        if self._is_mobile():
+            self.dd_user_preset.width = 190
+            self.topbar_host.content = ft.Column(
+                spacing=6,
+                tight=True,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Row(
+                                spacing=8,
+                                tight=True,
+                                expand=True,
+                                controls=[
+                                    self.conn_dot,
+                                    ft.Column(
+                                        spacing=0,
+                                        tight=True,
+                                        expand=True,
+                                        controls=[
+                                            ft.Text("BP1048 DSP", size=14, weight=ft.FontWeight.W_700, color=T.TEXT_PRIMARY),
+                                            self.lbl_device,
+                                        ],
+                                    ),
+                                ],
+                            ),
+                            ft.Row(
+                                spacing=2,
+                                tight=True,
+                                controls=[
+                                    ft.IconButton(ft.Icons.REFRESH_ROUNDED, icon_size=20, tooltip="Odśwież", on_click=lambda _: self.page.run_task(self._async_load_state)),
+                                    ft.IconButton(ft.Icons.CHECK_CIRCLE_ROUNDED, icon_size=22, icon_color=T.ACCENT_GREEN, tooltip="Zastosuj EQ (RAM)", on_click=lambda _: self.page.run_task(self._async_apply_eq)),
+                                    ft.IconButton(ft.Icons.SAVE_ROUNDED, icon_size=22, icon_color=T.ACCENT_AMBER, tooltip="Zapisz Flash", on_click=lambda _: self._confirm_save_flash()),
+                                ],
+                            ),
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            self.dd_user_preset,
+                            ft.Button("Wczytaj", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.run_task(self._async_load_preset)),
+                            ft.IconButton(ft.Icons.BOOKMARK_ADD_OUTLINED, icon_size=20, tooltip="Zapisz preset", on_click=lambda _: self._open_save_preset_dialog()),
+                        ],
+                    ),
+                ],
+            )
+        else:
+            self.dd_user_preset.width = 210
+            self.topbar_host.content = ft.Row(
                 wrap=True,
                 spacing=12,
                 run_spacing=8,
@@ -201,34 +289,15 @@ class Bp1048FletApp:
                         ],
                     ),
                 ],
-            ),
-        )
-
-        self.body_host = ft.Container(expand=True, padding=ft.Padding.symmetric(horizontal=14, vertical=10))
-
-        self.mobile_nav = ft.NavigationBar(
-            visible=self._is_mobile(),
-            bgcolor=T.BG_SURFACE,
-            indicator_color="#330A84FF",
-            selected_index=0,
-            on_change=self._on_mobile_nav_change,
-            destinations=[
-                ft.NavigationBarDestination(icon=ft.Icons.EQUALIZER_ROUNDED, label="EQ & Gainy"),
-                ft.NavigationBarDestination(icon=ft.Icons.SETTINGS_INPUT_COMPONENT_ROUNDED, label="SPDIF / I/O"),
-                ft.NavigationBarDestination(icon=ft.Icons.TUNE_ROUNDED, label="Efekty"),
-                ft.NavigationBarDestination(icon=ft.Icons.USB_ROUNDED, label="USB Diag"),
-            ],
-        )
-
-        self.page.navigation_bar = self.mobile_nav
-        self.page.add(ft.Column(controls=[topbar, self.body_host], expand=True, spacing=0))
+            )
 
     def _rebuild_nav_pills(self) -> None:
         tabs = [
             (0, "Filtry EQ & Gainy"),
-            (1, "SPDIF & I/O"),
-            (2, "Delay & Efekty"),
-            (3, "Diagnostyka USB"),
+            (1, "Pomiar (Room EQ)"),
+            (2, "SPDIF & I/O"),
+            (3, "Delay & Efekty"),
+            (4, "Diagnostyka USB"),
         ]
         self.nav_pills_row.visible = not self._is_mobile()
         self.nav_pills_row.controls = [
@@ -275,6 +344,7 @@ class Bp1048FletApp:
         self.mobile_nav.visible = now_mobile
         self._rebuild_nav_pills()
         if was_mobile != now_mobile:
+            self._rebuild_topbar()
             if self.full_state:
                 self._render_active_tab()
         elif self.active_tab == 0 and hasattr(self, "peq_chart") and self.full_state:
@@ -342,8 +412,10 @@ class Bp1048FletApp:
         if self.active_tab == 0:
             self.body_host.content = self._build_tab_eq_and_gains()
         elif self.active_tab == 1:
-            self.body_host.content = self._build_tab_io()
+            self.body_host.content = self._build_tab_room_correction()
         elif self.active_tab == 2:
+            self.body_host.content = self._build_tab_io()
+        elif self.active_tab == 3:
             self.body_host.content = self._build_tab_fx()
         else:
             self.body_host.content = self._build_tab_diagnostics()
@@ -535,10 +607,45 @@ class Bp1048FletApp:
             ),
         )
 
-        # 4. Compact 10-band Filter Table (RIGHT)
+        # 4. Compact 10-band Filter Table (Desktop inline / Mobile clean tappable rows opening edit modal)
         filter_rows: list[ft.Control] = []
         if self.eq_draft:
             for idx, flt in enumerate(self.eq_draft["filters"][:10]):
+                if mobile:
+                    c_en = ft.Checkbox(
+                        value=bool(flt["enabled"]),
+                        on_change=lambda e, r=idx: self._on_filter_edit(r, "enabled", bool(e.control.value)),
+                    )
+                    no_gain = flt["type"] in ("LP", "HP", "BP", "NH")
+                    gain_txt = "—" if no_gain else f"{float(flt['gain_db']):+.2f} dB"
+                    summary = f"{flt['type']}  •  {int(flt['freq_hz'])} Hz  •  Q {float(flt['q']):.3f}  •  {gain_txt}"
+                    filter_rows.append(
+                        ft.Container(
+                            padding=ft.Padding.symmetric(horizontal=8, vertical=6),
+                            bgcolor=T.BG_ELEVATED if flt["enabled"] else T.BG_SURFACE,
+                            border=ft.Border.all(1, T.BORDER_SUBTLE),
+                            border_radius=10,
+                            ink=True,
+                            on_click=lambda _e, r=idx: self._open_edit_filter_dialog(r),
+                            content=ft.Row(
+                                spacing=6,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[
+                                    c_en,
+                                    ft.Text(f"F{idx+1}", width=24, size=12, weight=ft.FontWeight.W_700, color=T.ACCENT_BLUE),
+                                    ft.Text(
+                                        summary,
+                                        size=12,
+                                        color=T.TEXT_PRIMARY if flt["enabled"] else T.TEXT_MUTED,
+                                        expand=True,
+                                    ),
+                                    ft.Icon(ft.Icons.EDIT_ROUNDED, size=18, color=T.TEXT_SECONDARY),
+                                ],
+                            ),
+                        )
+                    )
+                    continue
+
                 no_gain = flt["type"] in ("LP", "HP", "BP", "NH")
                 c_en = ft.Checkbox(
                     value=bool(flt["enabled"]),
@@ -779,8 +886,298 @@ class Bp1048FletApp:
         self._toast(f"Załadowano preset EQ '{pname}' (kliknij Zastosuj EQ do DSP).")
         self.page.update()
 
+    def _open_edit_filter_dialog(self, idx: int) -> None:
+        if not self.eq_draft:
+            return
+        flt = self.eq_draft["filters"][idx]
+        cur = dict(flt)
+
+        chk_en = ft.Checkbox(label="Filtr aktywny (ON)", value=bool(cur["enabled"]), on_change=lambda e: cur.__setitem__("enabled", bool(e.control.value)))
+        dd_t = ft.Dropdown(
+            value=cur["type"],
+            width=140,
+            dense=True,
+            bgcolor=T.BG_ELEVATED,
+            border_color=T.BORDER_SUBTLE,
+            options=[ft.DropdownOption(key=c, text=c) for c in FILTER_CODES],
+            on_select=lambda e: cur.__setitem__("type", str(e.control.value)),
+        )
+        pm_f, _ = _pm_control(int(cur["freq_hz"]), is_float=False, min_val=10, max_val=24000, step=1, suffix=" Hz", width=86, on_change=lambda v: cur.__setitem__("freq_hz", int(v)))
+        pm_q, _ = _pm_control(float(cur["q"]), is_float=True, min_val=0.05, max_val=30.0, step=0.001, decimals=3, width=86, on_change=lambda v: cur.__setitem__("q", float(v)))
+        pm_g, _ = _pm_control(float(cur["gain_db"]), is_float=True, min_val=-24.0, max_val=24.0, step=0.01, decimals=2, suffix=" dB", width=86, on_change=lambda v: cur.__setitem__("gain_db", float(v)))
+
+        def _save(_e: Any) -> None:
+            self.eq_draft["filters"][idx] = cur
+            self.page.pop_dialog()
+            self._render_active_tab()
+            self.page.update()
+
+        dlg = ft.AlertDialog(
+            title=ft.Text(f"Edycja filtra F{idx + 1}"),
+            content=ft.Column(
+                tight=True,
+                spacing=10,
+                controls=[
+                    chk_en,
+                    ft.Row(controls=[ft.Text("Typ:", width=90, color=T.TEXT_SECONDARY), dd_t]),
+                    ft.Row(controls=[ft.Text("Częstotl.:", width=90, color=T.TEXT_SECONDARY), pm_f]),
+                    ft.Row(controls=[ft.Text("Q:", width=90, color=T.TEXT_SECONDARY), pm_q]),
+                    ft.Row(controls=[ft.Text("Gain:", width=90, color=T.TEXT_SECONDARY), pm_g]),
+                ],
+            ),
+            actions=[
+                ft.TextButton("Anuluj", on_click=lambda _: self.page.pop_dialog()),
+                ft.Button("Zapisz filtr", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=_save),
+            ],
+        )
+        self.page.show_dialog(dlg)
+
     # -----------------------------------------------------------------------
-    # TAB 1: SPDIF & I/O Extension Modes
+    # TAB 1: Room Correction (Acoustic Sweep + Calibration for PC & Android)
+    # -----------------------------------------------------------------------
+    def _build_tab_room_correction(self) -> ft.Control:
+        devs = rc.list_audio_devices()
+        inputs = devs.get("inputs", [])
+        outputs = devs.get("outputs", [])
+        err_msg = devs.get("error")
+
+        if inputs and self._rc_in_dev is None:
+            self._rc_in_dev = inputs[0]["id"]
+        if outputs and self._rc_out_dev is None:
+            arylic_out = next((o for o in outputs if "up2stream" in o["name"].lower() or "arylic" in o["name"].lower()), None)
+            self._rc_out_dev = (arylic_out or outputs[0])["id"]
+
+        dd_in = ft.Dropdown(
+            label="Wejście audio (mikrofon / interfejs)",
+            value=str(self._rc_in_dev) if self._rc_in_dev is not None else None,
+            dense=True,
+            expand=True,
+            bgcolor=T.BG_ELEVATED,
+            border_color=T.BORDER_SUBTLE,
+            options=[ft.DropdownOption(key=str(d["id"]), text=d["name"]) for d in inputs],
+            on_select=lambda e: setattr(self, "_rc_in_dev", int(e.control.value)),
+        )
+        dd_out = ft.Dropdown(
+            label="Wyjście audio (Arylic USB Audio)",
+            value=str(self._rc_out_dev) if self._rc_out_dev is not None else None,
+            dense=True,
+            expand=True,
+            bgcolor=T.BG_ELEVATED,
+            border_color=T.BORDER_SUBTLE,
+            options=[ft.DropdownOption(key=str(d["id"]), text=d["name"]) for d in outputs],
+            on_select=lambda e: setattr(self, "_rc_out_dev", int(e.control.value)),
+        )
+        dd_target = ft.Dropdown(
+            label="Krzywa docelowa",
+            value=self._rc_target_mode,
+            dense=True,
+            width=240,
+            bgcolor=T.BG_ELEVATED,
+            border_color=T.BORDER_SUBTLE,
+            options=[
+                ft.DropdownOption(key="flat", text="Liniowa (Flat 0 dB)"),
+                ft.DropdownOption(key="harman", text="Harman (+2.5 dB bas, -1.5 dB góra)"),
+                ft.DropdownOption(key="warm", text="Ciepła (+3 dB bas, -3 dB góra)"),
+            ],
+            on_select=lambda e: setattr(self, "_rc_target_mode", str(e.control.value)),
+        )
+
+        self.lbl_rc_status = ft.Text(self._rc_status_text, size=12, color=T.TEXT_SECONDARY)
+        l_ok = self._rc_meas_l is not None
+        r_ok = self._rc_meas_r is not None
+        cal_ok = self._rc_mic_cal is not None
+
+        controls: list[ft.Control] = [
+            T.card(
+                content=ft.Column(
+                    spacing=10,
+                    controls=[
+                        ft.Text("Pomiar pokoju i automatyczna kalibracja (Room EQ)", size=16, weight=ft.FontWeight.W_700),
+                        ft.Text(
+                            "Generuje logarytmiczny sweep 20 Hz – 20 kHz (4 s) osobno na kanał Lewy i Prawy, "
+                            "wylicza charakterystykę pokoju i automatycznie rozkłada korekcję na Main(10) + Left(10) + Right(10) DSP.",
+                            size=12,
+                            color=T.TEXT_SECONDARY,
+                        ),
+                        *(
+                            [ft.Text(f"⚠ {err_msg}", color=T.ACCENT_AMBER, size=12)]
+                            if err_msg
+                            else []
+                        ),
+                        ft.Row(controls=[dd_in], wrap=True),
+                        ft.Row(controls=[dd_out], wrap=True),
+                        ft.Row(
+                            wrap=True,
+                            spacing=10,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                dd_target,
+                                ft.OutlinedButton(
+                                    "Kalibracja mikrofonu (.cal)" + (" ✓" if cal_ok else ""),
+                                    on_click=lambda _: self._open_mic_cal_dialog(),
+                                ),
+                            ],
+                        ),
+                        ft.Row(
+                            wrap=True,
+                            spacing=8,
+                            controls=[
+                                ft.Button(
+                                    "1. Zmierz LEWY" + (" ✓" if l_ok else ""),
+                                    bgcolor=T.ACCENT_BLUE,
+                                    color=T.TEXT_PRIMARY,
+                                    on_click=lambda _: self.page.run_task(self._async_measure_channel, "L"),
+                                ),
+                                ft.Button(
+                                    "2. Zmierz PRAWY" + (" ✓" if r_ok else ""),
+                                    bgcolor=T.ACCENT_BLUE,
+                                    color=T.TEXT_PRIMARY,
+                                    on_click=lambda _: self.page.run_task(self._async_measure_channel, "R"),
+                                ),
+                                ft.Button(
+                                    "3. Kalibruj i wgraj do DSP (Main+L+R)",
+                                    bgcolor=T.ACCENT_GREEN,
+                                    color="#09120B",
+                                    disabled=not (l_ok and r_ok),
+                                    on_click=lambda _: self.page.run_task(self._async_calibrate_and_apply),
+                                ),
+                            ],
+                        ),
+                        ft.Container(
+                            bgcolor="#0B0D13",
+                            border=ft.Border.all(1, T.BORDER_SUBTLE),
+                            border_radius=10,
+                            padding=10,
+                            content=self.lbl_rc_status,
+                        ),
+                    ],
+                )
+            )
+        ]
+        return ft.Column(controls=controls, spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
+
+    def _open_mic_cal_dialog(self) -> None:
+        tf = ft.TextField(
+            multiline=True,
+            min_lines=6,
+            max_lines=12,
+            width=480,
+            hint_text="Wklej zawartość pliku .cal / .txt (np. dla Behringer ECM8000 / UMIK-1: częstotliwość_Hz dB)...",
+            text_size=11,
+        )
+
+        def _save(_e: Any) -> None:
+            txt = (tf.value or "").strip()
+            if not txt:
+                self._rc_mic_cal = None
+                self.page.pop_dialog()
+                self._render_active_tab()
+                self._toast("Usunięto plik kalibracyjny mikrofonu.")
+                self.page.update()
+                return
+            try:
+                self._rc_mic_cal = rc.parse_mic_cal_text(txt)
+                self.page.pop_dialog()
+                self._render_active_tab()
+                self._toast(f"Wczytano kalibrację mikrofonu ({len(self._rc_mic_cal[0])} punktów).")
+                self.page.update()
+            except Exception as exc:
+                self._toast(str(exc), T.ACCENT_RED)
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Plik kalibracyjny mikrofonu (.cal / .txt)"),
+            content=tf,
+            actions=[
+                ft.TextButton("Wyczyść", on_click=lambda _: (setattr(tf, "value", ""), _save(None))),
+                ft.TextButton("Anuluj", on_click=lambda _: self.page.pop_dialog()),
+                ft.Button("Zastosuj", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=_save),
+            ],
+        )
+        self.page.show_dialog(dlg)
+
+    async def _async_measure_channel(self, channel: str) -> None:
+        self._rc_status_text = f"Trwa pomiar kanału {channel} (odtwarzanie sweepa 20 Hz – 20 kHz, 4 s)... Zachowaj ciszę."
+        self._render_active_tab()
+        self.page.update()
+        try:
+            def _run() -> Any:
+                rec, inv = rc.play_and_record_sweep(
+                    channel=channel,
+                    input_device=self._rc_in_dev,
+                    output_device=self._rc_out_dev,
+                    duration_s=4.0,
+                )
+                return rc.analyze_sweep_recording(rec, inv, mic_cal=self._rc_mic_cal)
+
+            curve = await asyncio.to_thread(_run)
+            if channel == "L":
+                self._rc_meas_l = curve
+            else:
+                self._rc_meas_r = curve
+            mn, mx = float(curve.min()), float(curve.max())
+            self._rc_status_text = (
+                f"Pomiar kanału {channel} zakończony! Zakres odchyłek pokoju: {mn:+.1f} dB .. {mx:+.1f} dB. "
+                + ("Możesz teraz kliknąć '3. Kalibruj i wgraj do DSP'." if (self._rc_meas_l is not None and self._rc_meas_r is not None) else "Zmierz teraz drugi kanał.")
+            )
+            self._render_active_tab()
+            self._toast(f"Zmierzono kanał {channel}!")
+            self.page.update()
+        except Exception as exc:
+            self._rc_status_text = f"Błąd pomiaru kanału {channel}: {exc}"
+            self._render_active_tab()
+            self._toast(f"Błąd pomiaru: {exc}", T.ACCENT_RED)
+            self.page.update()
+
+    async def _async_calibrate_and_apply(self) -> None:
+        if self._rc_meas_l is None or self._rc_meas_r is None:
+            return
+        self._rc_status_text = "Wyliczanie optymalnej korekcji Main(10) + Left(10) + Right(10)..."
+        self._render_active_tab()
+        self.page.update()
+        try:
+            cal = await asyncio.to_thread(
+                rc.calibrate_from_measurements,
+                self._rc_meas_l,
+                self._rc_meas_r,
+                self._rc_target_mode,
+            )
+            res = cal.opt_result
+            if self.full_state:
+                eqs = self._effects_by_type(proto.TYPE_EQ)
+                gains = self._effects_by_type(proto.TYPE_GAIN)
+                m_eff = next((e for e in eqs if "main" in e["name"].lower()), None)
+                l_eff = next((e for e in eqs if "left" in e["name"].lower()), None)
+                r_eff = next((e for e in eqs if "right" in e["name"].lower()), None)
+                pre_g = next((g for g in gains if g["name"].lower() == "pre gain"), None)
+                post_g = next((g for g in gains if g["name"].lower() == "post gain"), None)
+                if m_eff:
+                    m_eff["state"] = await asyncio.to_thread(self.device.write_eq, m_eff["effect_id"], res.main_eq)
+                if l_eff:
+                    l_eff["state"] = await asyncio.to_thread(self.device.write_eq, l_eff["effect_id"], res.left_eq)
+                if r_eff:
+                    r_eff["state"] = await asyncio.to_thread(self.device.write_eq, r_eff["effect_id"], res.right_eq)
+                if pre_g:
+                    pre_g["state"] = await asyncio.to_thread(self.device.write_gain, pre_g["effect_id"], abs(res.recommended_pre_gain_db) >= 0.05, False, res.recommended_pre_gain_db)
+                if post_g:
+                    comp = min(12.0, max(0.0, -res.recommended_pre_gain_db))
+                    post_g["state"] = await asyncio.to_thread(self.device.write_gain, post_g["effect_id"], comp >= 0.05, False, comp)
+
+            self.eq_draft = None
+            self._rc_status_text = (
+                f"Skalibrowano i wgrano do DSP! Dokładność: L RMSE={res.rmse_l_db:.2f} dB, R RMSE={res.rmse_r_db:.2f} dB | "
+                f"Pre Gain={res.recommended_pre_gain_db:+.2f} dB, Post Gain={min(12.0, max(0.0, -res.recommended_pre_gain_db)):+.2f} dB."
+            )
+            self._render_active_tab()
+            self._toast("Room Correction wgrany do DSP (RAM)! Kliknij Zapisz Flash, aby zachować.")
+            self.page.update()
+        except Exception as exc:
+            self._rc_status_text = f"Błąd kalibracji: {exc}"
+            self._render_active_tab()
+            self._toast(f"Błąd kalibracji: {exc}", T.ACCENT_RED)
+            self.page.update()
+
+    # -----------------------------------------------------------------------
+    # TAB 2: SPDIF & I/O Extension Modes
     # -----------------------------------------------------------------------
     def _build_tab_io(self) -> ft.Control:
         if not self.full_state:
