@@ -56,6 +56,15 @@ class ArylicDspDevice:
         if not self._transport.is_open:
             self.open()
 
+    def _reconnect_transport(self) -> None:
+        try:
+            self._transport.close()
+        except Exception:
+            pass
+        time.sleep(0.08)
+        desc = self._transport.open(path=self._path, vid=self._vid)
+        self.device_info = desc.to_dict()
+
     def xfer(
         self,
         frame: bytes,
@@ -67,7 +76,7 @@ class ArylicDspDevice:
         with self._lock:
             self._ensure_open()
             last_err: Exception | None = None
-            for _attempt in range(retries):
+            for attempt in range(retries):
                 try:
                     self._transport.write_output_report(frame)
                     time.sleep(delay_s)
@@ -86,14 +95,32 @@ class ArylicDspDevice:
                         last_err = IOError(f"Invalid ACP response frame: {raw[:24].hex()}")
                 except Exception as exc:
                     last_err = exc
-                    time.sleep(0.05)
+                    if attempt < retries - 1:
+                        try:
+                            self._reconnect_transport()
+                        except Exception:
+                            time.sleep(0.08)
+                    else:
+                        time.sleep(0.05)
             raise RuntimeError(f"Błąd komunikacji HID po {retries} próbach: {last_err}")
 
-    def send_only(self, frame: bytes, delay_s: float = 0.04) -> None:
+    def send_only(self, frame: bytes, delay_s: float = 0.04, retries: int = 3) -> None:
         with self._lock:
             self._ensure_open()
-            self._transport.write_output_report(frame)
-            time.sleep(delay_s)
+            last_err: Exception | None = None
+            for attempt in range(retries):
+                try:
+                    self._transport.write_output_report(frame)
+                    time.sleep(delay_s)
+                    return
+                except Exception as exc:
+                    last_err = exc
+                    if attempt < retries - 1:
+                        try:
+                            self._reconnect_transport()
+                        except Exception:
+                            time.sleep(0.08)
+            raise RuntimeError(f"Błąd zapisu HID po {retries} próbach: {last_err}")
 
     def get_system_info(self) -> dict[str, Any]:
         _, payload = self.xfer(proto.build_query_frame(proto.CMD_SYSTEM_INFO), expect_cmd=proto.CMD_SYSTEM_INFO)

@@ -138,7 +138,10 @@ class Bp1048FletApp:
         self._rc_after_r: rc.SweepMeasurement | None = None
         self._rc_last_corr_l: Any = None
         self._rc_last_corr_r: Any = None
+        self._rc_last_pre_l: float = 0.0
+        self._rc_last_pre_r: float = 0.0
         self._rc_iteration: int = 0
+        self._rc_level_check_msg: str = ""
         self._rc_mic_cal: tuple[Any, Any] | None = None
         self._rc_mic_cal_name: str = ""
         self._rc_method: str = "mmm"  # "mmm" (pink noise figure-8) or "sweep" (log sweep)
@@ -1001,11 +1004,20 @@ class Bp1048FletApp:
         outputs = devs.get("outputs", [])
         err_msg = devs.get("error")
 
-        if inputs and self._rc_in_dev is None:
-            self._rc_in_dev = inputs[0]["id"]
         if outputs and self._rc_out_dev is None:
-            arylic_out = next((o for o in outputs if "up2stream" in o["name"].lower() or "arylic" in o["name"].lower()), None)
+            # Prefer MME/DirectSound Arylic USB output (avoids silent WASAPI/WDM-KS mismatches)
+            arylic_out = next(
+                (o for o in outputs if ("up2stream" in o["name"].lower() or "arylic" in o["name"].lower()) and "mme" in o.get("api", "").lower()),
+                None,
+            ) or next(
+                (o for o in outputs if "up2stream" in o["name"].lower() or "arylic" in o["name"].lower()),
+                None,
+            )
             self._rc_out_dev = (arylic_out or outputs[0])["id"]
+        if inputs and self._rc_in_dev is None:
+            out_api = next((o.get("api", "") for o in outputs if o["id"] == self._rc_out_dev), "")
+            same_api_in = next((i for i in inputs if out_api and i.get("api", "") == out_api), None)
+            self._rc_in_dev = (same_api_in or inputs[0])["id"]
 
         mobile = self._is_mobile()
         dd_w = max(260, int((self.page.width or 380) - 56)) if mobile else None
@@ -1357,6 +1369,15 @@ class Bp1048FletApp:
         action_btns: list[ft.Control] = []
         if step == 1:
             action_btns.append(
+                ft.Button(
+                    "🔊 Test głośności i mikrofonu (3 s)",
+                    bgcolor=T.ACCENT_GREEN,
+                    color="#09120B",
+                    disabled=self._rc_measuring,
+                    on_click=lambda _: self.page.run_task(self._async_level_check),
+                )
+            )
+            action_btns.append(
                 ft.Button("Rozpocznij → Krok 2 (LEWY)", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self._set_wiz_step(2))
             )
         elif step == 2:
@@ -1455,11 +1476,36 @@ class Bp1048FletApp:
                         spacing=8,
                         controls=[
                             ft.Text(badge, size=12, weight=ft.FontWeight.W_700, color=T.ACCENT_BLUE),
-                            ft.Row(controls=nav_pills, spacing=4, tight=True),
+                            ft.Row(
+                                spacing=6,
+                                tight=True,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[
+                                    *nav_pills,
+                                    ft.OutlinedButton(
+                                        "↺ Od nowa",
+                                        disabled=self._rc_measuring,
+                                        on_click=lambda _: self._clear_rc_measurements(reset_wizard=True),
+                                    ),
+                                ],
+                            ),
                         ],
                     ),
                     ft.Text(title, size=17, weight=ft.FontWeight.W_700, color=T.TEXT_PRIMARY),
                     ft.Text(desc, size=12, color=T.TEXT_SECONDARY),
+                    *(
+                        [
+                            ft.Container(
+                                bgcolor=T.BG_ELEVATED,
+                                border=ft.Border.all(1, T.BORDER_SUBTLE),
+                                border_radius=8,
+                                padding=8,
+                                content=ft.Text(self._rc_level_check_msg, size=12, weight=ft.FontWeight.W_600, color=T.TEXT_PRIMARY),
+                            )
+                        ]
+                        if (step == 1 and self._rc_level_check_msg)
+                        else []
+                    ),
                     self.rc_prog_txt,
                     self.rc_prog_bar,
                     ft.Row(wrap=True, spacing=8, controls=action_btns),
@@ -1495,17 +1541,68 @@ class Bp1048FletApp:
         self._render_active_tab()
         self.page.update()
 
-    def _clear_rc_measurements(self) -> None:
+    def _clear_rc_measurements(self, reset_wizard: bool = False) -> None:
         self._rc_before_l_list.clear()
         self._rc_before_r_list.clear()
         self._rc_after_l = None
         self._rc_after_r = None
         self._rc_last_corr_l = None
         self._rc_last_corr_r = None
+        self._rc_last_pre_l = 0.0
+        self._rc_last_pre_r = 0.0
         self._rc_iteration = 0
-        self._rc_status_text = "Wyczyszczono pomiary. Gotowy na nową serię."
+        self._rc_level_check_msg = ""
+        self._rc_prog_lbl = ""
+        self._rc_prog_val = 0.0
+        if reset_wizard:
+            self._wiz_step = 1
+        self._rc_status_text = "Wyczyszczono pomiary. Kreator gotowy od Kroku 1."
         self._render_active_tab()
         self.page.update()
+
+    async def _async_level_check(self) -> None:
+        """Play a 2.5 s pink noise burst on L+R and check microphone RMS/Peak dBFS level."""
+        if self._rc_measuring:
+            return
+        self._rc_measuring = True
+        self._rc_prog_lbl = "🔊 Test głośności (2.5 s) — słuchaj szumu z obu kolumn..."
+        self._rc_prog_val = 0.5
+        self._render_active_tab()
+        self.page.update()
+        try:
+            def _run() -> dict[str, Any]:
+                if self._rc_use_remote_mic:
+                    pink = rc.generate_pink_noise(duration_s=2.5)
+                    stereo = rc.build_stereo_signal(pink, channel="LR", tail_s=0.2)
+                    rec = self.remote_mic.record_with_playback(
+                        duration_s=2.7,
+                        label="Test głośności (L+R)",
+                        playback_fn=lambda: rc.play_only_stereo(stereo, output_device=self._rc_out_dev),
+                        is_mmm=False,
+                    )
+                else:
+                    rec = rc.play_and_record_mmm(
+                        channel="LR",
+                        input_device=self._rc_in_dev,
+                        output_device=self._rc_out_dev,
+                        duration_s=2.5,
+                    )
+                return rc.evaluate_level_check(rec)
+
+            info = await asyncio.to_thread(_run)
+            self._rc_level_check_msg = info["message"]
+            self._rc_status_text = info["message"]
+            self._rc_prog_lbl = info["message"]
+            self._toast(info["message"], T.ACCENT_GREEN if info["status"] == "ok" else T.ACCENT_AMBER)
+        except Exception as exc:
+            self._rc_level_check_msg = f"⚠ Błąd testu głośności: {exc}"
+            self._rc_status_text = self._rc_level_check_msg
+            self._toast(self._rc_level_check_msg, T.ACCENT_RED)
+        finally:
+            self._rc_measuring = False
+            self._rc_prog_val = 0.0
+            self._render_active_tab()
+            self.page.update()
 
     def _open_mic_cal_dialog(self) -> None:
         tf = ft.TextField(
@@ -1802,10 +1899,15 @@ class Bp1048FletApp:
                 8.0,
                 prior_l,
                 prior_r,
+                0.75,
+                self._rc_last_pre_l if refine else 0.0,
+                self._rc_last_pre_r if refine else 0.0,
             )
             import numpy as np
             self._rc_last_corr_l = np.array(cal.target_corr_l, dtype=np.float64)
             self._rc_last_corr_r = np.array(cal.target_corr_r, dtype=np.float64)
+            self._rc_last_pre_l = float(cal.opt_result.left_eq.pre_gain_db)
+            self._rc_last_pre_r = float(cal.opt_result.right_eq.pre_gain_db)
             self._rc_iteration = (self._rc_iteration + 1) if refine else 1
 
             res = cal.opt_result
@@ -2011,23 +2113,103 @@ class Bp1048FletApp:
         for eff in self._effects_by_type(proto.TYPE_DELAY, proto.TYPE_VIRTUAL_BASS, proto.TYPE_MV3D_PLUS, proto.TYPE_STEREO_WIDEN, proto.TYPE_EXCITER, proto.TYPE_DRC):
             st = eff["state"]
             eid = eff["effect_id"]
-            desc = fx_descriptions.get(eff["effect_type"], "Blok przetwarzania DSP układu BP1048.")
+            etype = eff["effect_type"]
+            desc = fx_descriptions.get(etype, "Blok przetwarzania DSP układu BP1048.")
             chk = ft.Checkbox(
                 label=f"{eff['name']} ({eff['effect_id_hex']})",
                 label_style=ft.TextStyle(size=14, weight=ft.FontWeight.W_600),
                 value=bool(st.get("enabled", False)),
-                on_change=lambda e, ef=eff, e_id=eid: self.page.run_task(self._async_toggle_fx, ef, e_id, bool(e.control.value)),
+                on_change=lambda e, ef=eff, e_id=eid: self.page.run_task(self._async_write_fx_param, ef, e_id, 0, 1 if e.control.value else 0, "ON/OFF"),
             )
+
+            param_controls: list[ft.Control] = []
+
+            def _add_int_param(label: str, sel: int, val: int, mn: int, mx: int, step: int = 1, suffix: str = "", w: int = 66) -> None:
+                pm, _ = _pm_control(
+                    int(val),
+                    is_float=False,
+                    min_val=mn,
+                    max_val=mx,
+                    step=step,
+                    suffix=suffix,
+                    width=w,
+                    on_change=lambda v, ef=eff, e_id=eid, s=sel, lb=label: self.page.run_task(self._async_write_fx_param, ef, e_id, s, int(v), lb),
+                )
+                param_controls.append(
+                    ft.Row(
+                        spacing=6,
+                        tight=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[ft.Text(f"{label}:", size=12, color=T.TEXT_SECONDARY), pm],
+                    )
+                )
+
+            if etype == proto.TYPE_DELAY:
+                _add_int_param("Opóźnienie L", 1, st.get("delay_l_ms", 0), 0, 500, 1, " ms")
+                _add_int_param("Opóźnienie R", 2, st.get("delay_r_ms", 0), 0, 500, 1, " ms")
+                param_controls.append(
+                    ft.Checkbox(
+                        label="High Quality (HQ)",
+                        value=bool(st.get("hq", False)),
+                        on_change=lambda e, ef=eff, e_id=eid: self.page.run_task(self._async_write_fx_param, ef, e_id, 3, 1 if e.control.value else 0, "HQ"),
+                    )
+                )
+            elif etype == proto.TYPE_VIRTUAL_BASS:
+                _add_int_param("Cutoff", 1, st.get("cutoff_hz", 80), 30, 300, 5, " Hz")
+                _add_int_param("Intensywność", 2, st.get("intensity", 50), 0, 100, 5, "%")
+                param_controls.append(
+                    ft.Checkbox(
+                        label="Enhanced",
+                        value=bool(st.get("enhanced", False)),
+                        on_change=lambda e, ef=eff, e_id=eid: self.page.run_task(self._async_write_fx_param, ef, e_id, 3, 1 if e.control.value else 0, "Enhanced"),
+                    )
+                )
+            elif etype == proto.TYPE_MV3D_PLUS:
+                _add_int_param("Intensywność 3D", 1, st.get("intensity", 50), 0, 100, 5, "%")
+            elif etype == proto.TYPE_STEREO_WIDEN:
+                _add_int_param("Szerokość bazy", 1, st.get("width", 50), 0, 100, 5, "%")
+            elif etype == proto.TYPE_EXCITER:
+                _add_int_param("Częstotliwość", 1, st.get("f_cut_hz", 3000), 500, 16000, 100, " Hz", w=74)
+                _add_int_param("Dry", 2, st.get("dry", 50), 0, 100, 5, "%")
+                _add_int_param("Wet", 3, st.get("wet", 50), 0, 100, 5, "%")
+            elif etype == proto.TYPE_DRC:
+                _add_int_param("Crossover", 1, st.get("crossover_hz", 1000), 20, 20000, 50, " Hz", w=74)
+                _add_int_param("Tryb (Mode)", 2, st.get("mode", 0), 0, 3, 1, "", w=48)
+                if "thresholds_db" in st:
+                    param_controls.append(
+                        ft.Text(
+                            f"Progi: {st.get('thresholds_db')} dB | Ratio: {st.get('ratios')} | Attack: {st.get('attacks_ms')} ms | Release: {st.get('releases_ms')} ms",
+                            size=11,
+                            color=T.TEXT_MUTED,
+                        )
+                    )
+
             cards.append(
                 T.card(
                     padding=12,
                     content=ft.Column(
-                        spacing=4,
+                        spacing=8,
                         controls=[
                             chk,
                             ft.Container(
                                 padding=ft.Padding.only(left=34),
                                 content=ft.Text(desc, size=12, color=T.TEXT_SECONDARY),
+                            ),
+                            *(
+                                [
+                                    ft.Container(
+                                        padding=ft.Padding.only(left=34, top=2),
+                                        content=ft.Row(
+                                            wrap=True,
+                                            spacing=14,
+                                            run_spacing=8,
+                                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                            controls=param_controls,
+                                        ),
+                                    )
+                                ]
+                                if param_controls
+                                else []
                             ),
                         ],
                     ),
@@ -2036,10 +2218,10 @@ class Bp1048FletApp:
 
         return ft.Column(controls=cards, spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
 
-    async def _async_toggle_fx(self, eff: dict[str, Any], eid: int, enabled: bool) -> None:
+    async def _async_write_fx_param(self, eff: dict[str, Any], eid: int, selector: int, value: int, label: str = "") -> None:
         try:
-            eff["state"] = await asyncio.to_thread(self.device.write_param_u16, eid, 0, 1 if enabled else 0)
-            self._toast(f"{eff['name']}: {'ON' if enabled else 'OFF'}")
+            eff["state"] = await asyncio.to_thread(self.device.write_param_u16, eid, selector, int(value))
+            self._toast(f"{eff['name']} ({label}): {value}")
         except Exception as exc:
             self._toast(f"Błąd efektu: {exc}", T.ACCENT_RED)
 

@@ -190,8 +190,8 @@ def analyze_sweep_full(
         cal_interp = np.interp(np.log10(eval_freqs), np.log10(cal_f), cal_db)
         smoothed = smoothed - cal_interp
 
-    # Midband reference level (400 Hz – 2000 Hz)
-    mid_mask = (eval_freqs >= 400.0) & (eval_freqs <= 2000.0)
+    # Broadband perceptual reference level (200 Hz – 4000 Hz) so wall reflections are balanced properly
+    mid_mask = (eval_freqs >= 200.0) & (eval_freqs <= 4000.0)
     ref_level = float(np.median(smoothed[mid_mask])) if np.any(mid_mask) else float(np.median(smoothed))
     return SweepMeasurement(
         curve_db=smoothed - ref_level,
@@ -249,7 +249,7 @@ def analyze_pink_noise_mmm(
         cal_interp = np.interp(np.log10(eval_freqs), np.log10(cal_f), cal_db)
         smoothed = smoothed - cal_interp
 
-    mid_mask = (eval_freqs >= 400.0) & (eval_freqs <= 2000.0)
+    mid_mask = (eval_freqs >= 200.0) & (eval_freqs <= 4000.0)
     ref_level = float(np.median(smoothed[mid_mask])) if np.any(mid_mask) else float(np.median(smoothed))
     return SweepMeasurement(
         curve_db=smoothed - ref_level,
@@ -364,7 +364,7 @@ def compute_correction_target(
 # ---------------------------------------------------------------------------
 
 def list_audio_devices() -> dict[str, list[dict[str, Any]]]:
-    """List available audio input/output devices on Desktop (or built-in on Android)."""
+    """List available audio input/output devices on Desktop (filtering out unreliable WDM-KS)."""
     if is_android():
         return {
             "inputs": [{"id": 0, "name": "Mikrofon telefonu (Android UNPROCESSED)"}],
@@ -375,14 +375,45 @@ def list_audio_devices() -> dict[str, list[dict[str, Any]]]:
     except ImportError:
         return {"inputs": [], "outputs": [], "error": "Zainstaluj 'sounddevice' (pip install sounddevice) na PC."}
 
+    hostapis = sd.query_hostapis()
     inputs: list[dict[str, Any]] = []
     outputs: list[dict[str, Any]] = []
     for idx, dev in enumerate(sd.query_devices()):
+        api_name = hostapis[dev["hostapi"]]["name"] if 0 <= dev["hostapi"] < len(hostapis) else ""
+        # WDM-KS on Windows frequently opens silently or fails with mismatched input/output
+        if "wdm-ks" in api_name.lower():
+            continue
+        label = f"[{idx}] {dev['name']} ({api_name})"
         if dev["max_input_channels"] > 0:
-            inputs.append({"id": idx, "name": f"[{idx}] {dev['name']}"})
+            inputs.append({"id": idx, "name": label, "api": api_name})
         if dev["max_output_channels"] > 0:
-            outputs.append({"id": idx, "name": f"[{idx}] {dev['name']}"})
+            outputs.append({"id": idx, "name": label, "api": api_name})
     return {"inputs": inputs, "outputs": outputs}
+
+
+def evaluate_level_check(recorded: np.ndarray) -> dict[str, Any]:
+    """Analyze recorded level-check burst (RMS & peak dBFS) to verify speaker volume and mic."""
+    rec = np.asarray(recorded, dtype=np.float64).ravel()
+    if len(rec) < 256:
+        return {"rms_dbfs": -99.0, "peak_dbfs": -99.0, "status": "silent", "message": "Brak danych z mikrofonu!"}
+    rms = float(np.sqrt(np.mean(rec ** 2)))
+    peak = float(np.max(np.abs(rec)))
+    rms_db = round(20.0 * math.log10(max(1e-6, rms)), 1)
+    peak_db = round(20.0 * math.log10(max(1e-6, peak)), 1)
+
+    if peak_db < -42.0 or rms_db < -50.0:
+        status = "silent"
+        msg = f"⚠ Cisza lub bardzo cicho (RMS {rms_db} dBFS, Peak {peak_db} dBFS)! Sprawdź wyjście audio, źródło USB w Arylicu i zwiększ głośność."
+    elif rms_db < -30.0:
+        status = "low"
+        msg = f"Trochę cicho (RMS {rms_db} dBFS, Peak {peak_db} dBFS) — podgłośnij lekko wzmacniacz dla lepszej precyzji."
+    elif peak_db > -2.5:
+        status = "clip"
+        msg = f"⚠ Za głośno — przesterowanie mikrofonu (Peak {peak_db} dBFS)! Ścisz lekko wzmacniacz."
+    else:
+        status = "ok"
+        msg = f"✓ Idealny poziom głośności (RMS {rms_db} dBFS, Peak {peak_db} dBFS)! Możesz rozpocząć pomiar."
+    return {"rms_dbfs": rms_db, "peak_dbfs": peak_db, "status": status, "message": msg}
 
 
 def build_stereo_signal(mono_sig: np.ndarray, channel: str = "L", tail_s: float = 0.45, fs: int = SAMPLE_RATE) -> np.ndarray:
@@ -408,6 +439,66 @@ def play_only_stereo(stereo_out: np.ndarray, output_device: int | None = None, f
     sd.play(stereo_out, samplerate=fs, device=output_device, blocking=True)
 
 
+def _sd_playrec_safe(
+    stereo_out: np.ndarray,
+    input_device: int | None,
+    output_device: int | None,
+    fs: int,
+) -> np.ndarray:
+    """Simultaneous playback + recording on Desktop, safely handling mismatched Windows Host APIs."""
+    import sounddevice as sd
+
+    same_api = True
+    try:
+        if input_device is not None and output_device is not None:
+            d_in = sd.query_devices(input_device)
+            d_out = sd.query_devices(output_device)
+            same_api = d_in["hostapi"] == d_out["hostapi"]
+    except Exception:
+        same_api = False
+
+    if same_api:
+        try:
+            rec = sd.playrec(
+                stereo_out,
+                samplerate=fs,
+                channels=1,
+                dtype="float32",
+                device=(input_device, output_device),
+                blocking=True,
+            )
+            return rec[:, 0]
+        except Exception:
+            pass
+
+    # Fallback: independent OutputStream + InputStream (works across any two Windows Host APIs!)
+    import threading
+
+    rec_buf = np.zeros((stereo_out.shape[0], 1), dtype=np.float32)
+    rec_err: list[Exception] = []
+
+    def _rec_worker() -> None:
+        try:
+            pos = 0
+            with sd.InputStream(samplerate=fs, channels=1, dtype="float32", device=input_device) as istream:
+                while pos < len(rec_buf):
+                    n = min(2048, len(rec_buf) - pos)
+                    chunk, _ = istream.read(n)
+                    rec_buf[pos : pos + len(chunk)] = chunk
+                    pos += len(chunk)
+        except Exception as exc:
+            rec_err.append(exc)
+
+    t = threading.Thread(target=_rec_worker, daemon=True)
+    t.start()
+    time.sleep(0.05)
+    sd.play(stereo_out, samplerate=fs, device=output_device, blocking=True)
+    t.join(timeout=4.0)
+    if rec_err:
+        raise rec_err[0]
+    return rec_buf[:, 0]
+
+
 def play_and_record_sweep(
     channel: str = "L",
     input_device: int | None = None,
@@ -423,17 +514,7 @@ def play_and_record_sweep(
         recorded = _android_play_record(stereo_out, fs)
         return recorded, inv_filter
 
-    import sounddevice as sd
-
-    rec = sd.playrec(
-        stereo_out,
-        samplerate=fs,
-        channels=1,
-        dtype="float32",
-        device=(input_device, output_device),
-        blocking=True,
-    )
-    return rec[:, 0], inv_filter
+    return _sd_playrec_safe(stereo_out, input_device, output_device, fs), inv_filter
 
 
 def play_and_record_mmm(
@@ -450,17 +531,7 @@ def play_and_record_mmm(
     if is_android():
         return _android_play_record(stereo_out, fs)
 
-    import sounddevice as sd
-
-    rec = sd.playrec(
-        stereo_out,
-        samplerate=fs,
-        channels=1,
-        dtype="float32",
-        device=(input_device, output_device),
-        blocking=True,
-    )
-    return rec[:, 0]
+    return _sd_playrec_safe(stereo_out, input_device, output_device, fs)
 
 
 def _android_play_only(stereo_out: np.ndarray, fs: int) -> None:
@@ -622,11 +693,14 @@ def calibrate_from_measurements(
     prior_corr_l: np.ndarray | None = None,
     prior_corr_r: np.ndarray | None = None,
     damping: float = 0.75,
+    prior_pre_l_db: float = 0.0,
+    prior_pre_r_db: float = 0.0,
 ) -> RoomCalibrationResult:
-    """Compute optimal Main(10) + Left(10) + Right(10) DSP filters + L/R level balance.
+    """Compute optimal Main(10) + Left(10) + Right(10) DSP filters + accumulated L/R level balance.
 
     When `prior_corr_l`/`prior_corr_r` are passed (iterative refinement after verification),
-    applies damped residual correction on top of the previous correction curve.
+    applies damped residual correction on top of the previous correction curve AND accumulates
+    L/R PreGain balance so wall-boosted speakers stay perfectly level-matched across iterations.
     """
     freqs = eq_opt.DEFAULT_FREQS
     curve_l = measured_l.curve_db if isinstance(measured_l, SweepMeasurement) else np.asarray(measured_l, dtype=np.float64)
@@ -639,7 +713,8 @@ def calibrate_from_measurements(
         curve_r, freqs, target_mode=target_mode, min_corr_hz=min_corr_hz, max_corr_hz=max_corr_hz, max_boost_db=max_boost_db
     )
 
-    if prior_corr_l is not None and prior_corr_r is not None:
+    is_refine = prior_corr_l is not None and prior_corr_r is not None
+    if is_refine:
         corr_l = np.clip(prior_corr_l + damping * delta_l, -15.0, max_boost_db)
         corr_r = np.clip(prior_corr_r + damping * delta_r, -15.0, max_boost_db)
     else:
@@ -651,17 +726,23 @@ def calibrate_from_measurements(
     left_eq, left_c = eq_opt.fit_peq_bank(corr_l - main_c, freqs, max_bands=10, min_freq=min_corr_hz, max_freq=max_corr_hz)
     right_eq, right_c = eq_opt.fit_peq_bank(corr_r - main_c, freqs, max_bands=10, min_freq=min_corr_hz, max_freq=max_corr_hz)
 
-    # Automatic L/R level matching for centered stereo image (via Left/Right EQ PreGain)
+    # Automatic L/R level matching (up to ±12 dB for asymmetric wall placement), accumulated across iterations!
     if isinstance(measured_l, SweepMeasurement) and isinstance(measured_r, SweepMeasurement):
-        bal_diff = float(np.clip(measured_l.raw_level_db - measured_r.raw_level_db, -6.0, 6.0))
-        if abs(bal_diff) >= 0.15:
-            # Attenuate the louder channel rather than boosting
-            if bal_diff > 0:
-                left_eq.pre_gain_db = round(-bal_diff, 2)
+        meas_diff = float(measured_l.raw_level_db - measured_r.raw_level_db)
+        if is_refine:
+            # prior_pre_l - prior_pre_r is the existing L-relative-to-R trim; subtract damped residual
+            net_l_minus_r = (prior_pre_l_db - prior_pre_r_db) - 0.85 * meas_diff
+        else:
+            net_l_minus_r = -meas_diff
+        net_l_minus_r = float(np.clip(net_l_minus_r, -12.0, 12.0))
+        if abs(net_l_minus_r) >= 0.15:
+            # Always attenuate the louder channel (keep max at 0.0 dB to avoid digital clipping)
+            if net_l_minus_r < 0:
+                left_eq.pre_gain_db = round(net_l_minus_r, 2)
                 right_eq.pre_gain_db = 0.0
             else:
                 left_eq.pre_gain_db = 0.0
-                right_eq.pre_gain_db = round(bal_diff, 2)
+                right_eq.pre_gain_db = round(-net_l_minus_r, 2)
 
     fit_l = main_c + left_c
     fit_r = main_c + right_c
