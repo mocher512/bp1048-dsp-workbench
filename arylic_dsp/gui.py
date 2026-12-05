@@ -303,16 +303,31 @@ class PlusMinusSpin(QWidget):
 
 
 class EqChartWidget(QWidget):
-    """Native Qt frequency response chart (20 Hz - 20 kHz, -20 dB .. +20 dB)."""
+    """Native Qt frequency response chart (20 Hz - 20 kHz, -20 dB .. +20 dB) with optional Main+Ch sum overlays."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(210)
+        self.setMinimumHeight(340)
         self._state: dict[str, Any] | None = None
+        self._overlays: list[tuple[str, str, bool, list[dict[str, Any]]]] = []
 
-    def set_eq_state(self, state: dict[str, Any] | None) -> None:
+    def set_eq_state(
+        self,
+        state: dict[str, Any] | None,
+        overlays: list[tuple[str, str, bool, list[dict[str, Any]]]] | None = None,
+    ) -> None:
         self._state = state
+        self._overlays = overlays or []
         self.update()
+
+    def _eval_state_at(self, st: dict[str, Any], freq: float) -> float:
+        if not st or not st.get("enabled", False):
+            return 0.0
+        total = float(st.get("pre_gain_db", 0.0))
+        for flt in st.get("filters", []):
+            if flt.get("enabled"):
+                total += _biquad_mag_db(flt, freq)
+        return total
 
     def paintEvent(self, event: Any) -> None:
         p = QPainter(self)
@@ -323,7 +338,7 @@ class EqChartWidget(QWidget):
         p.setPen(QPen(QColor("#2b3345"), 1))
         p.drawRoundedRect(0, 0, w - 1, h - 1, 6, 6)
 
-        pad_l, pad_r, pad_t, pad_b = 42, 14, 12, 24
+        pad_l, pad_r, pad_t, pad_b = 42, 14, 24, 24
         pw = max(10, w - pad_l - pad_r)
         ph = max(10, h - pad_t - pad_b)
 
@@ -361,18 +376,41 @@ class EqChartWidget(QWidget):
         if not self._state:
             return
 
+        steps = 240
+        freqs_arr = [f_min * ((f_max / f_min) ** (i / steps)) for i in range(steps + 1)]
+
+        # Draw overlay curves (e.g. Main EQ alone, Main + Channel sum)
+        legend_x = pad_l + 6
+        for label, color_hex, dashed, states_to_sum in self._overlays:
+            opath = QPainterPath()
+            for i, freq in enumerate(freqs_arr):
+                val = sum(self._eval_state_at(s, freq) for s in states_to_sum)
+                pt = QPointF(x_of(freq), y_of(val))
+                if i == 0:
+                    opath.moveTo(pt)
+                else:
+                    opath.lineTo(pt)
+            pen = QPen(QColor(color_hex), 2.0 if not dashed else 1.7)
+            if dashed:
+                pen.setStyle(Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.drawPath(opath)
+
+            # Legend item
+            p.setPen(QColor(color_hex))
+            sym = "┄ " if dashed else "━ "
+            txt = sym + label
+            p.drawText(legend_x, 15, txt)
+            legend_x += len(txt) * 7 + 12
+
+        # Draw primary active channel curve
         enabled = bool(self._state.get("enabled", False))
         pre_gain = float(self._state.get("pre_gain_db", 0.0))
         active_filters = [f for f in self._state.get("filters", []) if f.get("enabled")]
 
         path = QPainterPath()
-        steps = 220
-        for i in range(steps + 1):
-            freq = f_min * ((f_max / f_min) ** (i / steps))
-            total = pre_gain if enabled else 0.0
-            if enabled:
-                for flt in active_filters:
-                    total += _biquad_mag_db(flt, freq)
+        for i, freq in enumerate(freqs_arr):
+            total = self._eval_state_at(self._state, freq)
             pt = QPointF(x_of(freq), y_of(total))
             if i == 0:
                 path.moveTo(pt)
@@ -380,8 +418,11 @@ class EqChartWidget(QWidget):
                 path.lineTo(pt)
 
         curve_col = QColor("#3b82f6") if enabled else QColor("#64748b")
-        p.setPen(QPen(curve_col, 2.2))
+        p.setPen(QPen(curve_col, 2.3))
         p.drawPath(path)
+
+        p.setPen(curve_col)
+        p.drawText(legend_x, 15, "━ Bieżący kanał")
 
         # Active filter dots
         p.setBrush(QColor("#10b981"))
@@ -390,6 +431,73 @@ class EqChartWidget(QWidget):
             cx = x_of(float(flt.get("freq_hz", 1000)))
             cy = y_of(float(flt.get("gain_db", 0.0)) + pre_gain)
             p.drawEllipse(QPointF(cx, cy), 4.0, 4.0)
+
+
+class AddFilterFitDialog(QDialog):
+    """Add an extra filter; if all 10 bands are full, re-optimize to fit into 10 bands."""
+
+    def __init__(self, active_count: int, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Dodaj filtr do bieżącego kanału EQ")
+        self.resize(390, 230)
+        lay = QVBoxLayout(self)
+
+        if active_count >= 10:
+            msg = QLabel(
+                "Wszystkie 10 pasm jest zajętych — nowy filtr zostanie dodany do krzywej "
+                "i matematycznie upchnięty w limicie 10 pasm DSP."
+            )
+            msg.setStyleSheet("color: #f59e0b;")
+        else:
+            msg = QLabel(f"Masz {active_count}/10 aktywnych pasm — nowy filtr zostanie dodany w wolny slot.")
+            msg.setStyleSheet("color: #93a0b8;")
+        msg.setWordWrap(True)
+        lay.addWidget(msg)
+
+        grid = QGridLayout()
+        grid.addWidget(QLabel("Typ filtra:"), 0, 0)
+        self.combo_type = QComboBox()
+        for code, text in FILTER_TYPE_ITEMS:
+            self.combo_type.addItem(text, code)
+        grid.addWidget(self.combo_type, 0, 1)
+
+        grid.addWidget(QLabel("Częstotliwość:"), 1, 0)
+        self.spin_freq = PlusMinusSpin(is_float=False, minimum=10, maximum=24000, step=1, suffix=" Hz", spin_width=82)
+        self.spin_freq.setValue(1000)
+        grid.addWidget(self.spin_freq, 1, 1)
+
+        grid.addWidget(QLabel("Q:"), 2, 0)
+        self.spin_q = PlusMinusSpin(is_float=True, minimum=0.05, maximum=30.0, step=0.001, decimals=3, spin_width=82)
+        self.spin_q.setValue(1.414)
+        grid.addWidget(self.spin_q, 2, 1)
+
+        grid.addWidget(QLabel("Gain:"), 3, 0)
+        self.spin_gain = PlusMinusSpin(is_float=True, minimum=-24.0, maximum=24.0, step=0.01, decimals=2, suffix=" dB", spin_width=82)
+        self.spin_gain.setValue(-3.0)
+        grid.addWidget(self.spin_gain, 3, 1)
+
+        lay.addLayout(grid)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_ok = QPushButton("Dodaj i przelicz" if active_count >= 10 else "Dodaj filtr")
+        btn_ok.setProperty("variant", "success")
+        btn_ok.clicked.connect(self.accept)
+        btns.addWidget(btn_ok)
+
+        btn_cancel = QPushButton("Anuluj")
+        btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(btn_cancel)
+        lay.addLayout(btns)
+
+    def get_filter(self) -> proto.EqFilter:
+        return proto.EqFilter(
+            enabled=True,
+            filter_type=str(self.combo_type.currentData()),
+            freq_hz=int(self.spin_freq.value()),
+            q=float(self.spin_q.value()),
+            gain_db=float(self.spin_gain.value()),
+        )
 
 
 class ApoImportDialog(QDialog):
@@ -900,55 +1008,91 @@ class MainWindow(QMainWindow):
 
         tab_layout.addLayout(ch_bar)
 
-        # Chart + Toolbar
+        # BOTTOM: Horizontal splitter — Tall Chart on LEFT, Compact Filter Table on RIGHT
+        eq_splitter = QSplitter(Qt.Orientation.Horizontal)
+        tab_layout.addWidget(eq_splitter, 1)
+
+        # LEFT: Chart + Controls
         chart_box = QGroupBox("Charakterystyka częstotliwościowa")
         chart_lay = QVBoxLayout(chart_box)
-        tb = QHBoxLayout()
+        chart_lay.setSpacing(8)
 
+        tb1 = QHBoxLayout()
         self.chk_eq_enabled = QCheckBox("Blok EQ aktywny")
         self.chk_eq_enabled.toggled.connect(self._on_eq_header_changed)
-        tb.addWidget(self.chk_eq_enabled)
+        tb1.addWidget(self.chk_eq_enabled)
 
-        tb.addWidget(QLabel("PreGain (dB):"))
+        tb1.addWidget(QLabel("PreGain:"))
         self.spin_pregain = PlusMinusSpin(
-            is_float=True, minimum=-24.0, maximum=12.0, step=0.01, decimals=2, suffix=" dB", spin_width=76, btn_size=26
+            is_float=True, minimum=-24.0, maximum=12.0, step=0.01, decimals=2, suffix=" dB", spin_width=72, btn_size=24
         )
         self.spin_pregain.valueChanged.connect(self._on_eq_header_changed)
-        tb.addWidget(self.spin_pregain)
+        tb1.addWidget(self.spin_pregain)
 
-        self.lbl_active_bands = QLabel("0 / 10 pasm")
-        self.lbl_active_bands.setStyleSheet("color: #93c5fd; font-weight: 600; padding-left: 8px;")
-        tb.addWidget(self.lbl_active_bands)
-        tb.addStretch()
+        self.chk_show_sum = QCheckBox("Pokaż sumę z Main EQ")
+        self.chk_show_sum.setChecked(True)
+        self.chk_show_sum.toggled.connect(self._refresh_eq_chart_and_badge)
+        tb1.addWidget(self.chk_show_sum)
+        tb1.addStretch()
+        chart_lay.addLayout(tb1)
 
+        self.eq_chart = EqChartWidget()
+        chart_lay.addWidget(self.eq_chart, 1)
+
+        tb2 = QHBoxLayout()
         btn_copy_lr = QPushButton("Kopiuj L ↔ R")
         btn_copy_lr.clicked.connect(self._copy_lr)
-        tb.addWidget(btn_copy_lr)
+        tb2.addWidget(btn_copy_lr)
 
         btn_reset_eq = QPushButton("Wyzeruj EQ")
         btn_reset_eq.clicked.connect(self._reset_eq)
-        tb.addWidget(btn_reset_eq)
+        tb2.addWidget(btn_reset_eq)
+
+        tb2.addStretch()
 
         btn_apply_eq = QPushButton("Zastosuj EQ do DSP (RAM)")
         btn_apply_eq.setProperty("variant", "success")
         btn_apply_eq.clicked.connect(self._apply_eq)
-        tb.addWidget(btn_apply_eq)
+        tb2.addWidget(btn_apply_eq)
+        chart_lay.addLayout(tb2)
 
-        chart_lay.addLayout(tb)
-        self.eq_chart = EqChartWidget()
-        chart_lay.addWidget(self.eq_chart)
-        tab_layout.addWidget(chart_box)
+        eq_splitter.addWidget(chart_box)
 
-        # 10-band EQ table
+        # RIGHT: Compact narrow 10-band EQ table + Add Filter button
+        filters_box = QGroupBox("Filtry EQ (10 pasm)")
+        filters_lay = QVBoxLayout(filters_box)
+        filters_lay.setContentsMargins(6, 10, 6, 6)
+        filters_lay.setSpacing(6)
+
+        f_hdr = QHBoxLayout()
+        self.lbl_active_bands = QLabel("0 / 10 pasm")
+        self.lbl_active_bands.setStyleSheet("color: #93c5fd; font-weight: 600;")
+        f_hdr.addWidget(self.lbl_active_bands)
+        f_hdr.addStretch()
+
+        btn_add_flt = QPushButton("+ Dodaj filtr (upchnij w 10)")
+        btn_add_flt.setProperty("variant", "primary")
+        btn_add_flt.setToolTip("Dodaj nowy filtr; jeśli wszystkie 10 pasm jest zajętych, przeliczy i upchnie całość w 10 pasmach")
+        btn_add_flt.clicked.connect(self._add_and_fit_filter)
+        f_hdr.addWidget(btn_add_flt)
+        filters_lay.addLayout(f_hdr)
+
         self.eq_table = QTableWidget(10, 6)
-        self.eq_table.setHorizontalHeaderLabels(["Pasmo", "ON", "Typ filtra", "Częstotliwość (Hz)", "Q", "Gain (dB)"])
+        self.eq_table.setHorizontalHeaderLabels(["#", "ON", "Typ", "Częst. (Hz)", "Q", "Gain (dB)"])
         self.eq_table.verticalHeader().setVisible(False)
-        self.eq_table.verticalHeader().setDefaultSectionSize(32)
+        self.eq_table.verticalHeader().setDefaultSectionSize(30)
         self.eq_table.setAlternatingRowColors(True)
-        self.eq_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.eq_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.eq_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        tab_layout.addWidget(self.eq_table, 1)
+        hdr = self.eq_table.horizontalHeader()
+        for col in range(6):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setStretchLastSection(False)
+        filters_lay.addWidget(self.eq_table, 1)
+
+        filters_box.setMinimumWidth(520)
+        filters_box.setMaximumWidth(575)
+        eq_splitter.addWidget(filters_box)
+        eq_splitter.setStretchFactor(0, 3)
+        eq_splitter.setStretchFactor(1, 2)
 
         self.tabs.addTab(tab, "Filtry EQ, Gainy && Equalizer APO")
 
@@ -1197,29 +1341,30 @@ class MainWindow(QMainWindow):
             self.eq_table.setCellWidget(row, 1, chk_wrap)
 
             combo = QComboBox()
-            for code, text in FILTER_TYPE_ITEMS:
-                combo.addItem(text, code)
+            for code, _text in FILTER_TYPE_ITEMS:
+                combo.addItem(code, code)
+            combo.setFixedWidth(56)
             idx = max(0, combo.findData(flt["type"]))
             combo.setCurrentIndex(idx)
             combo.currentIndexChanged.connect(lambda _i, r=row, cb=combo: self._on_filter_type_change(r, cb.currentData()))
             self.eq_table.setCellWidget(row, 2, combo)
 
             spin_freq = PlusMinusSpin(
-                is_float=False, minimum=10, maximum=24000, step=1, suffix=" Hz", spin_width=74, btn_size=22
+                is_float=False, minimum=10, maximum=24000, step=1, suffix=" Hz", spin_width=64, btn_size=21
             )
             spin_freq.setValue(int(flt["freq_hz"]))
             spin_freq.valueChanged.connect(lambda val, r=row: self._on_filter_change(r, "freq_hz", val))
             self.eq_table.setCellWidget(row, 3, spin_freq)
 
             spin_q = PlusMinusSpin(
-                is_float=True, minimum=0.05, maximum=30.0, step=0.001, decimals=3, spin_width=68, btn_size=22
+                is_float=True, minimum=0.05, maximum=30.0, step=0.001, decimals=3, spin_width=58, btn_size=21
             )
             spin_q.setValue(float(flt["q"]))
             spin_q.valueChanged.connect(lambda val, r=row: self._on_filter_change(r, "q", val))
             self.eq_table.setCellWidget(row, 4, spin_q)
 
             spin_gain = PlusMinusSpin(
-                is_float=True, minimum=-24.0, maximum=24.0, step=0.01, decimals=2, suffix=" dB", spin_width=74, btn_size=22
+                is_float=True, minimum=-24.0, maximum=24.0, step=0.01, decimals=2, suffix=" dB", spin_width=64, btn_size=21
             )
             spin_gain.setValue(float(flt["gain_db"]))
             no_gain = flt["type"] in ("LP", "HP", "BP", "NH")
@@ -1254,7 +1399,73 @@ class MainWindow(QMainWindow):
             return
         cnt = sum(1 for f in self.eq_draft["filters"] if f.get("enabled"))
         self.lbl_active_bands.setText(f"{cnt} / 10 aktywnych pasm")
-        self.eq_chart.set_eq_state(self.eq_draft)
+
+        overlays: list[tuple[str, str, bool, list[dict[str, Any]]]] = []
+        if self.chk_show_sum.isChecked() and self.full_state:
+            eqs = self._effects_by_type(proto.TYPE_EQ)
+            current = self._find_effect(self.selected_eq_id)
+            main_eff = next((e for e in eqs if "main" in e["name"].lower()), None)
+            if current and main_eff:
+                cur_name = current["name"].lower()
+                if "main" in cur_name:
+                    # Editing Main EQ: show resulting Main+Left and Main+Right
+                    left_eff = next((e for e in eqs if "left" in e["name"].lower()), None)
+                    right_eff = next((e for e in eqs if "right" in e["name"].lower()), None)
+                    if left_eff:
+                        overlays.append(("Main + Left", "#10b981", True, [self.eq_draft, left_eff["state"]]))
+                    if right_eff:
+                        overlays.append(("Main + Right", "#ef4444", True, [self.eq_draft, right_eff["state"]]))
+                else:
+                    # Editing Left / Right / Mono: show Main EQ (gray dashed) and Main + Channel sum (amber dashed)
+                    main_st = main_eff["state"]
+                    overlays.append(("Main EQ", "#64748b", True, [main_st]))
+                    overlays.append((f"Suma: Main + {current['name']}", "#f59e0b", True, [main_st, self.eq_draft]))
+
+        self.eq_chart.set_eq_state(self.eq_draft, overlays=overlays)
+
+    def _add_and_fit_filter(self) -> None:
+        if not self.eq_draft or self.selected_eq_id is None:
+            return
+        active_cnt = sum(1 for f in self.eq_draft["filters"] if f.get("enabled"))
+        dlg = AddFilterFitDialog(active_cnt, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        new_flt = dlg.get_filter()
+
+        if active_cnt < 10:
+            # Place directly into first disabled slot
+            for i, f in enumerate(self.eq_draft["filters"]):
+                if not f.get("enabled"):
+                    self.eq_draft["filters"][i] = new_flt.to_dict()
+                    break
+            self.eq_draft["enabled"] = True
+            self._render_eq_section()
+            self.status_bar.showMessage("Dodano nowy filtr w wolny slot (kliknij 'Zastosuj EQ do DSP', aby wysłać).", 4500)
+            return
+
+        # All 10 bands are full: combine all 11 filters and re-fit into 10 bands!
+        self.status_bar.showMessage("Przeliczanie 11 filtrów i upychanie w 10 pasmach DSP...")
+        QApplication.processEvents()
+        try:
+            all_11 = [proto.EqFilter.from_dict(f) for f in self.eq_draft["filters"] if f.get("enabled")]
+            all_11.append(new_flt)
+            freqs = eq_opt.DEFAULT_FREQS
+            target_db = eq_opt.eval_filter_list_db(all_11, 0.0, freqs)
+            fitted_state, fitted_curve = eq_opt.fit_peq_bank(target_db, freqs, max_bands=10, stop_tol_db=0.05)
+            fitted_state.pre_gain_db = float(self.eq_draft.get("pre_gain_db", 0.0))
+            err = fitted_curve - target_db
+            rmse = float((err ** 2).mean() ** 0.5)
+            max_e = float(abs(err).max())
+
+            self.eq_draft = fitted_state.to_dict()
+            self.eq_draft["_eid"] = self.selected_eq_id
+            self._render_eq_section()
+            self.status_bar.showMessage(
+                f"Upchnięto 11 filtrów w 10 pasmach (RMSE={rmse:.2f} dB, max={max_e:.2f} dB). Kliknij 'Zastosuj EQ do DSP', aby wysłać.",
+                7000,
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Błąd przeliczania filtrów", str(exc))
 
     def _apply_eq(self) -> None:
         if not self.eq_draft or self.selected_eq_id is None:
