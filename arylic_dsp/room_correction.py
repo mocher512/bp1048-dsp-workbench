@@ -102,7 +102,7 @@ def analyze_sweep_recording(
     S = np.fft.rfft(ref, n_fft)
     # Regularized Wiener deconvolution: H = R * conj(S) / (|S|^2 + eps)
     power = (S.real * S.real + S.imag * S.imag)
-    eps = 1e-6 * float(np.max(power))
+    eps = 1e-10 * float(np.max(power))
     H = R * np.conj(S) / (power + eps)
     ir = np.fft.irfft(H, n_fft)
 
