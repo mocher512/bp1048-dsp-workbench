@@ -1,7 +1,7 @@
 [project]
-name = "bp1048-dsp-workbench"
-version = "0.2.0"
-description = "Cross-platform (Windows, Linux, Android) Flet DSP controller for MVSilicon BP1048 / Arylic Up2Stream."
+name = "arcdsp"
+version = "0.3.0"
+description = "ArcDSP — Cross-platform (Windows, Linux, Android) Arylic BP1048 DSP & Auto Room Correction workbench."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -18,7 +18,7 @@ desktop = [
 
 [tool.flet]
 org = "com.mocher512"
-product = "BP1048 DSP Workbench"
+product = "ArcDSP"
 company = "mocher512"
 copyright = "Copyright (c) 2026 mocher512"
 

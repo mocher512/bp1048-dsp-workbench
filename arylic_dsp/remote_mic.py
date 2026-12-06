@@ -26,7 +26,7 @@ SAFARI_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>BP1048 — Kreator Pomiaru (iPhone 16)</title>
+<title>ArcDSP — Kreator Pomiaru (iPhone 16)</title>
 <style>
   :root { color-scheme: dark; }
   body {
@@ -79,7 +79,7 @@ SAFARI_HTML = """<!doctype html>
 </head>
 <body>
 <div class="card">
-  <div id="stepBadge" class="badge">Kreator pomiaru • iPhone 16</div>
+  <div id="stepBadge" class="badge">ArcDSP • Mikrofon iPhone 16</div>
   <h1 id="wizTitle">Bezprzewodowy Mikrofon</h1>
   <div id="wizHint" class="hint">Kliknij przycisk poniżej, aby odblokować mikrofon. Trzymaj dolną krawędź iPhone'a skierowaną do przodu (na wysokości uszu).</div>
 

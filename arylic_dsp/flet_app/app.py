@@ -145,8 +145,9 @@ class Bp1048FletApp:
         self._filter_setters: dict[int, tuple[Callable[[Any], None], Callable[[Any], None]]] = {}
         self._rc_before_l_list: list[rc.SweepMeasurement] = []
         self._rc_before_r_list: list[rc.SweepMeasurement] = []
-        self._rc_after_l: rc.SweepMeasurement | None = None
-        self._rc_after_r: rc.SweepMeasurement | None = None
+        self._rc_after_l_list: list[rc.SweepMeasurement] = []
+        self._rc_after_r_list: list[rc.SweepMeasurement] = []
+        self._rc_echo_hint: str = ""
         self._rc_last_corr_l: Any = None
         self._rc_last_corr_r: Any = None
         self._rc_last_pre_l: float = 0.0
@@ -172,8 +173,14 @@ class Bp1048FletApp:
         self.page.run_task(self._async_load_state)
 
     def _setup_page(self) -> None:
-        self.page.title = "BP1048 DSP Workbench"
+        self.page.title = "ArcDSP — Auto Room Correction & DSP"
         self.page.theme_mode = ft.ThemeMode.DARK
+        icon_p = Path(__file__).resolve().parents[2] / "assets" / "icon.png"
+        if icon_p.exists():
+            try:
+                self.page.window.icon = str(icon_p)
+            except Exception:
+                pass
         self.page.bgcolor = T.BG_CANVAS
         self.page.padding = 0
         self.page.window.width = 1360
@@ -267,7 +274,7 @@ class Bp1048FletApp:
                                         tight=True,
                                         expand=True,
                                         controls=[
-                                            ft.Text("BP1048 DSP", size=14, weight=ft.FontWeight.W_700, color=T.TEXT_PRIMARY),
+                                            ft.Text("ArcDSP", size=15, weight=ft.FontWeight.W_700, color=T.TEXT_PRIMARY),
                                             self.lbl_device,
                                         ],
                                     ),
@@ -317,7 +324,7 @@ class Bp1048FletApp:
                                 spacing=1,
                                 tight=True,
                                 controls=[
-                                    ft.Text("BP1048 DSP Workbench", size=16, weight=ft.FontWeight.W_700, color=T.TEXT_PRIMARY),
+                                    ft.Text("ArcDSP", size=17, weight=ft.FontWeight.W_700, color=T.TEXT_PRIMARY),
                                     self.lbl_device,
                                 ],
                             ),
@@ -1495,6 +1502,8 @@ class Bp1048FletApp:
 
         before_l = rc.average_measurements(self._rc_before_l_list) if self._rc_before_l_list else None
         before_r = rc.average_measurements(self._rc_before_r_list) if self._rc_before_r_list else None
+        after_l = rc.average_measurements(self._rc_after_l_list) if self._rc_after_l_list else None
+        after_r = rc.average_measurements(self._rc_after_r_list) if self._rc_after_r_list else None
         cal_ok = self._rc_mic_cal is not None
         cal_lbl = f"Kalibracja mikr. ({self._rc_mic_cal_name or 'własna'}) ✓" if cal_ok else "Kalibracja mikr. (.cal / iPhone 16)"
 
@@ -1505,8 +1514,8 @@ class Bp1048FletApp:
             eq_opt.DEFAULT_FREQS,
             before_l=before_l.curve_db if before_l else None,
             before_r=before_r.curve_db if before_r else None,
-            after_l=self._rc_after_l.curve_db if self._rc_after_l else None,
-            after_r=self._rc_after_r.curve_db if self._rc_after_r else None,
+            after_l=after_l.curve_db if after_l else None,
+            after_r=after_r.curve_db if after_r else None,
         )
         room_chart = self.room_chart
 
@@ -1524,11 +1533,11 @@ class Bp1048FletApp:
             else:
                 dist_hint = f"Lewa kolumna jest bliżej o ~{abs(dist):.1f} cm ({abs(m_before['time_diff_ms']):.2f} ms) — odsuń lekko lewą dla idealnej fazy"
 
-            if self._rc_after_l and self._rc_after_r:
-                m_after = rc.compute_room_metrics(self._rc_after_l, self._rc_after_r, self._rc_target_mode)
+            if after_l and after_r:
+                m_after = rc.compute_room_metrics(after_l, after_r, self._rc_target_mode)
                 metrics_controls.append(
                     ft.Text(
-                        f"PRZED → PO korekcji (iteracja {self._rc_iteration}):\n"
+                        f"PRZED → PO korekcji (iteracja {self._rc_iteration}, weryfikacja z L:{len(self._rc_after_l_list)} / R:{len(self._rc_after_r_list)} pkt):\n"
                         f"• Odchyłka od celu (RMSE):  Lewy {m_before['rmse_l_db']} dB → {m_after['rmse_l_db']} dB  |  Prawy {m_before['rmse_r_db']} dB → {m_after['rmse_r_db']} dB\n"
                         f"• Zgodność stereofonii (L–R):  {m_before['stereo_match_rmse_db']} dB → {m_after['stereo_match_rmse_db']} dB\n"
                         f"• Balans głośności L vs R:  {m_before['level_balance_lr_db']:+.2f} dB → {m_after['level_balance_lr_db']:+.2f} dB\n"
@@ -1540,7 +1549,7 @@ class Bp1048FletApp:
             else:
                 metrics_controls.append(
                     ft.Text(
-                        f"Pomiar PRZED korekcją (L: {len(self._rc_before_l_list)} pom., R: {len(self._rc_before_r_list)} pom.):\n"
+                        f"Pomiar PRZED korekcją (L: {len(self._rc_before_l_list)} pkt, R: {len(self._rc_before_r_list)} pkt):\n"
                         f"• Odchyłka od celu (RMSE):  Lewy {m_before['rmse_l_db']} dB (max {m_before['max_dev_l_db']} dB)  |  Prawy {m_before['rmse_r_db']} dB (max {m_before['max_dev_r_db']} dB)\n"
                         f"• Zgodność stereofonii (L–R):  {m_before['stereo_match_rmse_db']} dB  |  Balans L vs R: {m_before['level_balance_lr_db']:+.2f} dB\n"
                         f"• {dist_hint}",
@@ -1548,6 +1557,8 @@ class Bp1048FletApp:
                         color=T.TEXT_PRIMARY,
                     )
                 )
+            if self._rc_echo_hint:
+                metrics_controls.append(ft.Text(self._rc_echo_hint, size=12, color=T.ACCENT_BLUE))
 
         self.lbl_rc_status = ft.Text(self._rc_status_text, size=12, color=T.TEXT_SECONDARY)
         self.rc_prog_bar = ft.ProgressBar(
@@ -1651,21 +1662,26 @@ class Bp1048FletApp:
                             spacing=8,
                             controls=[
                                 ft.OutlinedButton(
-                                    "Weryfikuj LEWY (po)" + (" ✓" if self._rc_after_l else ""),
+                                    f"+ Weryfikuj LEWY po ({len(self._rc_after_l_list)})",
                                     disabled=self._rc_measuring,
                                     on_click=lambda _: self.page.run_task(self._async_measure_channel, "L", True),
                                 ),
                                 ft.OutlinedButton(
-                                    "Weryfikuj PRAWY (po)" + (" ✓" if self._rc_after_r else ""),
+                                    f"+ Weryfikuj PRAWY po ({len(self._rc_after_r_list)})",
                                     disabled=self._rc_measuring,
                                     on_click=lambda _: self.page.run_task(self._async_measure_channel, "R", True),
                                 ),
                                 ft.Button(
-                                    "Dostrojenie (iteracja +1)",
+                                    "✨ Popraw filtry wg weryfikacji (+1)",
                                     bgcolor=T.ACCENT_PURPLE,
                                     color=T.TEXT_PRIMARY,
-                                    disabled=self._rc_measuring or not (self._rc_after_l and self._rc_after_r and self._rc_last_corr_l is not None),
+                                    disabled=self._rc_measuring or not (after_l and after_r and self._rc_last_corr_l is not None),
                                     on_click=lambda _: self.page.run_task(self._async_calibrate_and_apply, True),
+                                ),
+                                ft.OutlinedButton(
+                                    "Wyczyść serię PO",
+                                    disabled=not (self._rc_after_l_list or self._rc_after_r_list),
+                                    on_click=lambda _: self._clear_rc_after_only(),
                                 ),
                             ],
                         ),
@@ -1673,8 +1689,8 @@ class Bp1048FletApp:
                         *(
                             [
                                 ft.Container(
-                                    bgcolor="#122119" if (self._rc_after_l and self._rc_after_r) else T.BG_ELEVATED,
-                                    border=ft.Border.all(1, T.ACCENT_GREEN if (self._rc_after_l and self._rc_after_r) else T.BORDER_SUBTLE),
+                                    bgcolor="#122119" if (after_l and after_r) else T.BG_ELEVATED,
+                                    border=ft.Border.all(1, T.ACCENT_GREEN if (after_l and after_r) else T.BORDER_SUBTLE),
                                     border_radius=10,
                                     padding=10,
                                     content=ft.Column(controls=metrics_controls, spacing=4),
@@ -1794,9 +1810,11 @@ class Bp1048FletApp:
             if self._rc_iteration > 0:
                 action_btns.append(ft.OutlinedButton("Dalej → Krok 5 (Weryfikacja PO)", on_click=lambda _: self._set_wiz_step(5)))
         elif step == 5:
+            after_l_ok = bool(self._rc_after_l_list)
+            after_r_ok = bool(self._rc_after_r_list)
             action_btns.append(
                 ft.Button(
-                    "▶ Weryfikuj LEWY (po)" + (" ✓" if self._rc_after_l else ""),
+                    f"▶ + Weryfikuj LEWY po ({len(self._rc_after_l_list)})",
                     bgcolor=T.ACCENT_BLUE,
                     color=T.TEXT_PRIMARY,
                     disabled=self._rc_measuring,
@@ -1805,17 +1823,17 @@ class Bp1048FletApp:
             )
             action_btns.append(
                 ft.Button(
-                    "▶ Weryfikuj PRAWY (po)" + (" ✓" if self._rc_after_r else ""),
+                    f"▶ + Weryfikuj PRAWY po ({len(self._rc_after_r_list)})",
                     bgcolor=T.ACCENT_BLUE,
                     color=T.TEXT_PRIMARY,
                     disabled=self._rc_measuring,
                     on_click=lambda _: self.page.run_task(self._async_measure_channel, "R", True, False),
                 )
             )
-            if self._rc_after_l and self._rc_after_r and self._rc_last_corr_l is not None:
+            if after_l_ok and after_r_ok and self._rc_last_corr_l is not None:
                 action_btns.append(
                     ft.Button(
-                        "✨ Dostrojenie (iteracja +1)",
+                        "✨ Popraw filtry wg weryfikacji (+1)",
                         bgcolor=T.ACCENT_PURPLE,
                         color=T.TEXT_PRIMARY,
                         disabled=self._rc_measuring,
@@ -1824,6 +1842,7 @@ class Bp1048FletApp:
                 )
                 if not has_arylic:
                     action_btns.append(ft.OutlinedButton("Zaktualizowana tabela 30 pasm", on_click=lambda _: self._open_car_30band_eq_dialog()))
+                action_btns.append(ft.OutlinedButton("Eksportuj do APO (.txt)", on_click=lambda _: self._open_export_room_apo_dialog()))
 
         nav_pills = [
             ft.Container(
@@ -1916,11 +1935,19 @@ class Bp1048FletApp:
         self._render_active_tab()
         self.page.update()
 
+    def _clear_rc_after_only(self) -> None:
+        self._rc_after_l_list.clear()
+        self._rc_after_r_list.clear()
+        self._rc_status_text = "Wyczyszczono pomiary weryfikacyjne PO — możesz zmierzyć nową serię wielopunktową."
+        self._render_active_tab()
+        self.page.update()
+
     def _clear_rc_measurements(self, reset_wizard: bool = False) -> None:
         self._rc_before_l_list.clear()
         self._rc_before_r_list.clear()
-        self._rc_after_l = None
-        self._rc_after_r = None
+        self._rc_after_l_list.clear()
+        self._rc_after_r_list.clear()
+        self._rc_echo_hint = ""
         self._rc_last_corr_l = None
         self._rc_last_corr_r = None
         self._rc_last_cal_res = None
@@ -2253,9 +2280,15 @@ class Bp1048FletApp:
 
             if verify_after:
                 if channel == "L":
-                    self._rc_after_l = meas
+                    self._rc_after_l_list.append(meas)
                 else:
-                    self._rc_after_r = meas
+                    self._rc_after_r_list.append(meas)
+                if self._rc_after_l_list and self._rc_after_r_list:
+                    ref_l = self._rc_before_l_list[0].peak_time_ms if self._rc_before_l_list else self._rc_after_l_list[0].peak_time_ms
+                    ref_r = self._rc_before_r_list[0].peak_time_ms if self._rc_before_r_list else self._rc_after_r_list[0].peak_time_ms
+                    ep = rc.compute_echo_position(self._rc_after_l_list[-1], self._rc_after_r_list[-1], ref_l, ref_r)
+                    if ep["valid"]:
+                        self._rc_echo_hint = str(ep["summary"])
             else:
                 if channel == "L":
                     self._rc_before_l_list.append(meas)
@@ -2265,6 +2298,17 @@ class Bp1048FletApp:
                     self._rc_before_r_list.append(meas)
                     if auto_advance and self._wiz_step == 3:
                         self._wiz_step = 4
+                if self._rc_before_l_list and self._rc_before_r_list:
+                    ep = rc.compute_echo_position(
+                        self._rc_before_l_list[-1],
+                        self._rc_before_r_list[-1],
+                        self._rc_before_l_list[0].peak_time_ms,
+                        self._rc_before_r_list[0].peak_time_ms,
+                    )
+                    if ep["valid"]:
+                        pts_guide = ["Środek (baza)", "Przód (+20 cm)", "Lewo (-25 cm)", "Prawo (+25 cm)", "Tył (-20 cm)"]
+                        nxt = pts_guide[min(len(pts_guide) - 1, min(len(self._rc_before_l_list), len(self._rc_before_r_list)))]
+                        self._rc_echo_hint = f"{ep['summary']}  •  Następny sugerowany punkt (Sweep): {nxt}"
 
             mn, mx = float(meas.curve_db.min()), float(meas.curve_db.max())
             t_info = "" if math.isnan(meas.peak_time_ms) else f", impuls {meas.peak_time_ms:.2f} ms"
@@ -2283,9 +2327,10 @@ class Bp1048FletApp:
 
     async def _async_calibrate_and_apply(self, refine: bool = False, auto_advance: bool = False) -> None:
         if refine:
-            if not (self._rc_after_l and self._rc_after_r and self._rc_last_corr_l is not None):
+            if not (self._rc_after_l_list and self._rc_after_r_list and self._rc_last_corr_l is not None):
                 return
-            src_l, src_r = self._rc_after_l, self._rc_after_r
+            src_l = rc.average_measurements(self._rc_after_l_list)
+            src_r = rc.average_measurements(self._rc_after_r_list)
             prior_l, prior_r = self._rc_last_corr_l, self._rc_last_corr_r
         else:
             if not (self._rc_before_l_list and self._rc_before_r_list):
@@ -2355,6 +2400,10 @@ class Bp1048FletApp:
                 self._toast("Wyliczono korekcję! Otwórz 'Tabela EQ 30 pasm (Samochód)'.")
 
             self.eq_draft = None
+            if refine:
+                # Clear old PO series so user can immediately measure the newly refined filters!
+                self._rc_after_l_list.clear()
+                self._rc_after_r_list.clear()
             if auto_advance and self._wiz_step == 4:
                 self._wiz_step = 5
             self._render_active_tab()

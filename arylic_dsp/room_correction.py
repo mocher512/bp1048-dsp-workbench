@@ -144,6 +144,77 @@ class SweepMeasurement:
     peak_time_ms: float         # Impulse peak arrival time (for L vs R distance delta)
 
 
+def _detect_first_arrival_idx(ir: np.ndarray, fs: int, threshold_ratio: float = 0.35) -> float:
+    """Detect direct-sound first arrival (ignoring louder early wall reflections!).
+
+    Searches up to 15 ms BEFORE the absolute maximum for the earliest peak exceeding
+    `threshold_ratio * max(|ir|)`, then refines with sub-sample parabolic interpolation.
+    """
+    abs_ir = np.abs(ir)
+    abs_peak = int(np.argmax(abs_ir))
+    peak_val = float(abs_ir[abs_peak])
+    if peak_val <= 1e-12:
+        return float(abs_peak)
+
+    # Look back up to 15 ms (~5 m) for direct sound that arrived before a strong wall reflection
+    lookback = int(0.015 * fs)
+    start_i = max(1, abs_peak - lookback)
+    thresh = peak_val * threshold_ratio
+    chosen = abs_peak
+    for i in range(start_i, abs_peak):
+        if abs_ir[i] >= thresh and abs_ir[i] >= abs_ir[i - 1] and abs_ir[i] >= abs_ir[i + 1]:
+            chosen = i
+            break
+
+    peak_f = float(chosen)
+    if 0 < chosen < len(ir) - 1:
+        y0, y1, y2 = float(abs_ir[chosen - 1]), float(abs_ir[chosen]), float(abs_ir[chosen + 1])
+        denom = y0 - 2.0 * y1 + y2
+        if abs(denom) > 1e-12:
+            peak_f += 0.5 * (y0 - y2) / denom
+    return peak_f
+
+
+def compute_echo_position(
+    meas_l: SweepMeasurement,
+    meas_r: SweepMeasurement,
+    ref_l_ms: float | None = None,
+    ref_r_ms: float | None = None,
+) -> dict[str, float | str]:
+    """Estimate lateral (L/R) and depth (front/back) mic offset via acoustic echolocation (TDOA)."""
+    if math.isnan(meas_l.peak_time_ms) or math.isnan(meas_r.peak_time_ms):
+        return {"valid": 0.0, "lateral_cm": 0.0, "depth_cm": 0.0, "summary": "Brak danych czasu (tryb MMM)"}
+    # TDOA: if L arrives earlier than R, mic is closer to Left speaker (negative lateral_cm)
+    tdoa_ms = meas_l.peak_time_ms - meas_r.peak_time_ms
+    if ref_l_ms is not None and ref_r_ms is not None and not (math.isnan(ref_l_ms) or math.isnan(ref_r_ms)):
+        ref_tdoa = ref_l_ms - ref_r_ms
+        # Relative lateral shift from calibrated center point (~17.15 cm per ms of TDOA change for stereo pair)
+        lat_cm = round((tdoa_ms - ref_tdoa) * 17.15, 1)
+        depth_cm = round((((meas_l.peak_time_ms + meas_r.peak_time_ms) - (ref_l_ms + ref_r_ms)) * 0.5) * 34.3, 1)
+    else:
+        lat_cm = round(tdoa_ms * 17.15, 1)
+        depth_cm = 0.0
+
+    if abs(lat_cm) < 3.0:
+        lat_txt = "na osi środka"
+    elif lat_cm < 0:
+        lat_txt = f"{abs(lat_cm):.0f} cm w LEWO"
+    else:
+        lat_txt = f"{abs(lat_cm):.0f} cm w PRAWO"
+
+    if abs(depth_cm) >= 4.0:
+        dep_txt = f", {abs(depth_cm):.0f} cm {'do przodu' if depth_cm < 0 else 'do tyłu'}"
+    else:
+        dep_txt = ""
+
+    return {
+        "valid": 1.0,
+        "lateral_cm": lat_cm,
+        "depth_cm": depth_cm,
+        "summary": f"Echolokacja: {lat_txt}{dep_txt}",
+    }
+
+
 def analyze_sweep_full(
     recorded: np.ndarray,
     inv_filter: np.ndarray,
@@ -151,7 +222,7 @@ def analyze_sweep_full(
     mic_cal: tuple[np.ndarray, np.ndarray] | None = None,
     eval_freqs: np.ndarray = eq_opt.DEFAULT_FREQS,
 ) -> SweepMeasurement:
-    """Deconvolve recorded sweep to obtain smoothed frequency response, relative level, and arrival time."""
+    """Deconvolve recorded sweep to obtain smoothed frequency response, relative level, and first-arrival time."""
     rec = np.asarray(recorded, dtype=np.float64).ravel()
     ref = np.asarray(inv_filter, dtype=np.float64).ravel()
     n_fft = 1 << int(math.ceil(math.log2(max(len(rec), len(ref)) * 2)))
@@ -163,14 +234,8 @@ def analyze_sweep_full(
     H = R * np.conj(S) / (power + eps)
     ir = np.fft.irfft(H, n_fft)
 
-    peak_idx = int(np.argmax(np.abs(ir)))
-    # Sub-sample parabolic interpolation for arrival time accuracy (~0.02 ms)
-    peak_f = float(peak_idx)
-    if 0 < peak_idx < len(ir) - 1:
-        y0, y1, y2 = abs(ir[peak_idx - 1]), abs(ir[peak_idx]), abs(ir[peak_idx + 1])
-        denom = (y0 - 2.0 * y1 + y2)
-        if abs(denom) > 1e-12:
-            peak_f += 0.5 * (y0 - y2) / denom
+    peak_f = _detect_first_arrival_idx(ir, fs)
+    peak_idx = int(round(peak_f))
     peak_time_ms = (peak_f / fs) * 1000.0
 
     # Window around main impulse peak (-5 ms .. +250 ms) using circular roll
