@@ -25,6 +25,7 @@ class RoomMeasurementChart:
         self._w = float(width)
         self._h = float(height)
         self._pad_l, self._pad_r, self._pad_t, self._pad_b = 38.0, 12.0, 22.0, 22.0
+        self._last_args: tuple[Any, ...] | None = None
         self.canvas = cv.Canvas(shapes=[], width=self._w, height=self._h)
         self.control = ft.Container(
             content=self.canvas,
@@ -35,6 +36,16 @@ class RoomMeasurementChart:
             width=self._w,
             height=self._h,
         )
+
+    def resize(self, width: float, height: float) -> None:
+        self._w = max(260.0, float(width))
+        self._h = max(180.0, float(height))
+        self.canvas.width = self._w
+        self.canvas.height = self._h
+        self.control.width = self._w
+        self.control.height = self._h
+        if self._last_args is not None:
+            self.render(*self._last_args)
 
     def _x_of(self, freq: float) -> float:
         pw = max(10.0, self._w - self._pad_l - self._pad_r)
@@ -52,6 +63,7 @@ class RoomMeasurementChart:
         after_l: np.ndarray | None = None,
         after_r: np.ndarray | None = None,
     ) -> None:
+        self._last_args = (freqs, before_l, before_r, after_l, after_r)
         shapes: list[cv.Shape] = []
         grid_p = ft.Paint(color="#1F2433", stroke_width=1, style=ft.PaintingStyle.STROKE)
         zero_p = ft.Paint(color="#475069", stroke_width=1.3, style=ft.PaintingStyle.STROKE)

@@ -130,6 +130,9 @@ class Bp1048FletApp:
         self.eq_draft: dict[str, Any] | None = None
         self.active_tab: int = 0
         self.show_main_sum: bool = True
+        self._eq_preset_additive: bool = True
+        self._eq_base_backups: dict[int, dict[str, Any]] = {}
+        self._rc_last_cal_res: Any = None
         self._gain_tasks: dict[int, asyncio.Task[Any]] = {}
         self._filter_setters: dict[int, tuple[Callable[[Any], None], Callable[[Any], None]]] = {}
         self._rc_before_l_list: list[rc.SweepMeasurement] = []
@@ -263,10 +266,14 @@ class Bp1048FletApp:
                                 ],
                             ),
                             ft.Row(
-                                spacing=2,
+                                spacing=4,
                                 tight=True,
                                 controls=[
-                                    ft.IconButton(ft.Icons.REFRESH_ROUNDED, icon_size=20, tooltip="Odśwież", on_click=lambda _: self.page.run_task(self._async_load_state)),
+                                    ft.OutlinedButton(
+                                        "Pobierz z DSP",
+                                        icon=ft.Icons.DOWNLOAD_ROUNDED,
+                                        on_click=lambda _: self.page.run_task(self._async_load_state),
+                                    ),
                                     ft.IconButton(ft.Icons.CHECK_CIRCLE_ROUNDED, icon_size=22, icon_color=T.ACCENT_GREEN, tooltip="Zastosuj EQ (RAM)", on_click=lambda _: self.page.run_task(self._async_apply_eq)),
                                     ft.IconButton(ft.Icons.SAVE_ROUNDED, icon_size=22, icon_color=T.ACCENT_AMBER, tooltip="Zapisz Flash", on_click=lambda _: self._confirm_save_flash()),
                                 ],
@@ -317,7 +324,7 @@ class Bp1048FletApp:
                             self.dd_user_preset,
                             ft.Button("Wczytaj", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.run_task(self._async_load_preset)),
                             ft.OutlinedButton("Zapisz", on_click=lambda _: self._open_save_preset_dialog()),
-                            ft.IconButton(ft.Icons.REFRESH_ROUNDED, tooltip="Odśwież DSP", on_click=lambda _: self.page.run_task(self._async_load_state)),
+                            ft.OutlinedButton("Pobierz z DSP", icon=ft.Icons.DOWNLOAD_ROUNDED, on_click=lambda _: self.page.run_task(self._async_load_state)),
                             ft.Button("Zastosuj EQ (RAM)", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda _: self.page.run_task(self._async_apply_eq)),
                             ft.Button("Zapisz Flash", bgcolor=T.ACCENT_AMBER, color="#111318", on_click=lambda _: self._confirm_save_flash()),
                         ],
@@ -367,9 +374,19 @@ class Bp1048FletApp:
         page_w = float(self.page.width or 1320)
         page_h = float(self.page.height or 820)
         if mobile:
-            return max(300.0, min(720.0, page_w - 48.0)), 250.0
-        chart_w = max(380.0, min(860.0, page_w - 705.0))
-        chart_h = max(260.0, min(460.0, page_h - 320.0))
+            return max(300.0, page_w - 44.0), 250.0
+        chart_w = max(380.0, page_w - 705.0)
+        chart_h = max(280.0, page_h - 300.0)
+        return chart_w, chart_h
+
+    def _compute_room_chart_size(self) -> tuple[float, float]:
+        mobile = self._is_mobile()
+        page_w = float(self.page.width or 1320)
+        page_h = float(self.page.height or 820)
+        if mobile:
+            return max(300.0, page_w - 52.0), 240.0
+        chart_w = max(520.0, page_w - 76.0)
+        chart_h = max(300.0, min(620.0, page_h * 0.48))
         return chart_w, chart_h
 
     def _on_resize(self, _e: Any) -> None:
@@ -379,11 +396,13 @@ class Bp1048FletApp:
         self._rebuild_nav_pills()
         if was_mobile != now_mobile:
             self._rebuild_topbar()
-            if self.full_state:
-                self._render_active_tab()
+            self._render_active_tab()
         elif self.active_tab == 0 and hasattr(self, "peq_chart") and self.full_state:
             cw, ch = self._compute_chart_size()
             self.peq_chart.resize(cw, ch)
+        elif self.active_tab == 1 and hasattr(self, "room_chart"):
+            rw, rh = self._compute_room_chart_size()
+            self.room_chart.resize(rw, rh)
         self.page.update()
 
     # -----------------------------------------------------------------------
@@ -469,8 +488,16 @@ class Bp1048FletApp:
                     controls=[
                         ft.Icon(ft.Icons.USB_OFF_ROUNDED, size=48, color=T.TEXT_MUTED),
                         ft.Text("Brak połączenia z układem BP1048 / Arylic", size=16, weight=ft.FontWeight.W_600),
-                        ft.Text("Podłącz wzmacniacz kablem USB (lub USB-C OTG na Androidzie) i kliknij Odśwież.", color=T.TEXT_SECONDARY, size=13),
-                        ft.Button("Połącz ponownie", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.run_task(self._async_load_state)),
+                        ft.Text("Podłącz wzmacniacz kablem USB (lub USB-C OTG na Androidzie) i kliknij Pobierz z DSP — albo użyj trybu pomiaru i eksportu APO bez Arylica.", color=T.TEXT_SECONDARY, size=13),
+                        ft.Row(
+                            alignment=ft.MainAxisAlignment.CENTER,
+                            wrap=True,
+                            spacing=10,
+                            controls=[
+                                ft.Button("Pobierz z DSP (Połącz)", icon=ft.Icons.DOWNLOAD_ROUNDED, bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.run_task(self._async_load_state)),
+                                ft.OutlinedButton("Przejdź do Pomiaru (bez Arylica / APO / Auto)", icon=ft.Icons.MIC_ROUNDED, on_click=lambda _: self._switch_tab(1)),
+                            ],
+                        ),
                     ],
                 ),
             )
@@ -536,13 +563,20 @@ class Bp1048FletApp:
             width=175,
             dense=True,
             text_size=12,
-            hint_text="Preset EQ...",
+            hint_text="Dodaj styl EQ...",
             bgcolor=T.BG_ELEVATED,
             border_color=T.BORDER_SUBTLE,
             border_radius=10,
             options=[ft.DropdownOption(key=k, text=k) for k in preset_mgr.BUILTIN_EQ_PRESETS],
-            on_select=lambda e: self._apply_builtin_eq_preset(e.control.value),
+            on_select=lambda e: self.page.run_task(self._async_apply_builtin_eq_preset, e.control.value),
         )
+        chk_add_preset = ft.Checkbox(
+            label="Dodaj do EQ (nie nadpisuj)",
+            label_style=ft.TextStyle(size=11),
+            value=self._eq_preset_additive,
+            on_change=lambda e: setattr(self, "_eq_preset_additive", bool(e.control.value)),
+        )
+        has_base_bak = self.selected_eq_id in self._eq_base_backups
 
         channel_bar = ft.Row(
             wrap=True,
@@ -555,8 +589,15 @@ class Bp1048FletApp:
                     wrap=True,
                     spacing=6,
                     tight=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
                         dd_builtin,
+                        chk_add_preset,
+                        *(
+                            [ft.OutlinedButton("Cofnij styl", on_click=lambda _: self._restore_eq_base_backup())]
+                            if has_base_bak
+                            else []
+                        ),
                         ft.Button("Import APO", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self._open_apo_import_dialog()),
                         ft.Button("Rozłóż >10 (Main+L+R)", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda _: self._open_smart_split_dialog()),
                         ft.OutlinedButton("Eksport L+R+Gainy", on_click=lambda _: self._export_combined_apo_dialog()),
@@ -927,16 +968,67 @@ class Bp1048FletApp:
         except Exception as exc:
             self._toast(f"Błąd kopiowania: {exc}", T.ACCENT_RED)
 
-    def _apply_builtin_eq_preset(self, pname: str | None) -> None:
+    async def _async_apply_builtin_eq_preset(self, pname: str | None) -> None:
         if not pname or self.selected_eq_id is None:
             return
         preset_eq = preset_mgr.BUILTIN_EQ_PRESETS.get(pname)
         if not preset_eq:
             return
-        self.eq_draft = copy.deepcopy(preset_eq)
+
+        if not self._eq_preset_additive or not self.eq_draft:
+            self.eq_draft = copy.deepcopy(preset_eq)
+            self.eq_draft["_eid"] = self.selected_eq_id
+            self._render_active_tab()
+            self._toast(f"Załadowano preset EQ '{pname}' (tryb nadpisania — kliknij Zastosuj EQ).")
+            self.page.update()
+            return
+
+        # Additive mode: preserve base EQ so style presets layer ON TOP without overwriting calibration!
+        eid = self.selected_eq_id
+        if eid not in self._eq_base_backups:
+            self._eq_base_backups[eid] = copy.deepcopy(self.eq_draft)
+        base = copy.deepcopy(self._eq_base_backups[eid])
+
+        base_active = [proto.EqFilter.from_dict(f) for f in base.get("filters", []) if f.get("enabled")]
+        style_active = [proto.EqFilter.from_dict(f) for f in preset_eq.get("filters", []) if f.get("enabled")]
+        combined = base_active + style_active
+        new_pre = round(float(base.get("pre_gain_db", 0.0)) + float(preset_eq.get("pre_gain_db", 0.0)), 2)
+
+        if len(combined) <= 10:
+            padded = [f.to_dict() for f in combined]
+            while len(padded) < 10:
+                padded.append({"enabled": False, "type": "PK", "freq_hz": 1000, "q": 0.707, "gain_db": 0.0})
+            self.eq_draft = {"enabled": True, "pre_gain_db": new_pre, "filters": padded, "_eid": eid}
+            self._render_active_tab()
+            self._toast(f"Dodano styl '{pname}' do obecnego EQ ({len(combined)}/10 filtrów). Kliknij Zastosuj EQ!")
+            self.page.update()
+            return
+
+        # >10 filters total: refit combined response cleanly into 10 optimal PEQ bands
+        self._toast(f"Łączenie obecnego EQ + '{pname}' ({len(combined)} filtrów → 10 pasm)...", T.ACCENT_AMBER)
+
+        def _merge_fit() -> tuple[dict[str, Any], float]:
+            freqs = eq_opt.DEFAULT_FREQS
+            target = eq_opt.eval_filter_list_db(combined, 0.0, freqs)
+            st, curve = eq_opt.fit_peq_bank(target, freqs, max_bands=10, stop_tol_db=0.05)
+            st.pre_gain_db = new_pre
+            rmse = float(((curve - target) ** 2).mean() ** 0.5)
+            return st.to_dict(), rmse
+
+        merged_dict, rmse = await asyncio.to_thread(_merge_fit)
+        merged_dict["_eid"] = eid
+        self.eq_draft = merged_dict
+        self._render_active_tab()
+        self._toast(f"Dodano styl '{pname}' na wierzch obecnego EQ (dopasowanie RMSE={rmse:.2f} dB). Kliknij Zastosuj EQ!")
+        self.page.update()
+
+    def _restore_eq_base_backup(self) -> None:
+        if self.selected_eq_id is None or self.selected_eq_id not in self._eq_base_backups:
+            return
+        self.eq_draft = copy.deepcopy(self._eq_base_backups.pop(self.selected_eq_id))
         self.eq_draft["_eid"] = self.selected_eq_id
         self._render_active_tab()
-        self._toast(f"Załadowano preset EQ '{pname}' (kliknij Zastosuj EQ do DSP).")
+        self._toast("Przywrócono bazowe EQ sprzed dodania stylu.")
         self.page.update()
 
     def _open_edit_filter_dialog(self, idx: int) -> None:
@@ -1131,16 +1223,17 @@ class Bp1048FletApp:
         cal_ok = self._rc_mic_cal is not None
         cal_lbl = f"Kalibracja mikr. ({self._rc_mic_cal_name or 'własna'}) ✓" if cal_ok else "Kalibracja mikr. (.cal / iPhone 16)"
 
-        # Before vs After comparison chart
-        chart_w = max(320.0, min(880.0, float(self.page.width or 1200) - 64.0))
-        room_chart = RoomMeasurementChart(width=chart_w, height=230 if mobile else 260)
-        room_chart.render(
+        # Before vs After comparison chart (scales dynamically with window / fullscreen)
+        rc_w, rc_h = self._compute_room_chart_size()
+        self.room_chart = RoomMeasurementChart(width=rc_w, height=rc_h)
+        self.room_chart.render(
             eq_opt.DEFAULT_FREQS,
             before_l=before_l.curve_db if before_l else None,
             before_r=before_r.curve_db if before_r else None,
             after_l=self._rc_after_l.curve_db if self._rc_after_l else None,
             after_r=self._rc_after_r.curve_db if self._rc_after_r else None,
         )
+        room_chart = self.room_chart
 
         # Metrics summary card (Before vs After + Stereo + Distance)
         metrics_controls: list[ft.Control] = []
@@ -1269,6 +1362,11 @@ class Bp1048FletApp:
                                     "Tabela EQ 30 pasm (Samochód)",
                                     disabled=not (before_l and before_r),
                                     on_click=lambda _: self._open_car_30band_eq_dialog(),
+                                ),
+                                ft.OutlinedButton(
+                                    "Eksportuj do APO (.txt)",
+                                    disabled=self._rc_last_cal_res is None,
+                                    on_click=lambda _: self._open_export_room_apo_dialog(),
                                 ),
                             ],
                         ),
@@ -1416,6 +1514,8 @@ class Bp1048FletApp:
             )
             if before_l and before_r:
                 action_btns.append(ft.OutlinedButton("Pokaż tabelę 30 pasm (Samochód)", on_click=lambda _: self._open_car_30band_eq_dialog()))
+            if self._rc_last_cal_res is not None:
+                action_btns.append(ft.OutlinedButton("Eksportuj do APO (.txt)", on_click=lambda _: self._open_export_room_apo_dialog()))
             if self._rc_iteration > 0:
                 action_btns.append(ft.OutlinedButton("Dalej → Krok 5 (Weryfikacja PO)", on_click=lambda _: self._set_wiz_step(5)))
         elif step == 5:
@@ -1548,6 +1648,7 @@ class Bp1048FletApp:
         self._rc_after_r = None
         self._rc_last_corr_l = None
         self._rc_last_corr_r = None
+        self._rc_last_cal_res = None
         self._rc_last_pre_l = 0.0
         self._rc_last_pre_r = 0.0
         self._rc_iteration = 0
@@ -1702,6 +1803,39 @@ class Bp1048FletApp:
                             color=T.TEXT_SECONDARY,
                         ),
                         ft.Text(table_txt, font_family="Consolas, monospace", size=12, selectable=True),
+                    ],
+                ),
+            ),
+            actions=[ft.Button("Zamknij", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.pop_dialog())],
+        )
+        self.page.show_dialog(dlg)
+
+    def _open_export_room_apo_dialog(self) -> None:
+        if self._rc_last_cal_res is None:
+            return
+        res = self._rc_last_cal_res.opt_result
+        txt = (
+            f"# BP1048 Room EQ — Export dla Equalizer APO (iteracja {self._rc_iteration}, krzywa: {self._rc_target_mode})\n"
+            f"Preamp: {res.recommended_pre_gain_db:+.2f} dB\n\n"
+            + apo.export_combined_apo_text(res.left_eq, res.right_eq, main_state=res.main_eq)
+        )
+        out_path = Path.cwd() / "room_eq_apo.txt"
+        try:
+            out_path.write_text(txt, encoding="utf-8")
+            saved_note = f"Zapisano plik Equalizer APO w: {out_path}"
+        except Exception:
+            saved_note = "Skopiuj poniższy plik konfiguracji Equalizer APO (.txt):"
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Eksport pomiaru Room EQ → Equalizer APO (.txt)"),
+            content=ft.Container(
+                width=580,
+                content=ft.Column(
+                    tight=True,
+                    spacing=8,
+                    controls=[
+                        ft.Text(saved_note, size=12, color=T.ACCENT_GREEN),
+                        ft.TextField(value=txt, multiline=True, read_only=True, min_lines=10, max_lines=16, text_size=11),
                     ],
                 ),
             ),
@@ -1904,6 +2038,7 @@ class Bp1048FletApp:
                 self._rc_last_pre_r if refine else 0.0,
             )
             import numpy as np
+            self._rc_last_cal_res = cal
             self._rc_last_corr_l = np.array(cal.target_corr_l, dtype=np.float64)
             self._rc_last_corr_r = np.array(cal.target_corr_r, dtype=np.float64)
             self._rc_last_pre_l = float(cal.opt_result.left_eq.pre_gain_db)
