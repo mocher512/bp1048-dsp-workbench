@@ -130,6 +130,14 @@ class Bp1048FletApp:
         self.eq_draft: dict[str, Any] | None = None
         self.active_tab: int = 0
         self.show_main_sum: bool = True
+        self._show_tone_panel: bool = False
+        self._tone_bass_db: float = 0.0
+        self._tone_bass_hz: int = 100
+        self._tone_treble_db: float = 0.0
+        self._tone_treble_hz: int = 8000
+        self._xover_hz: int = 80
+        self._xover_sub_gain_db: float = 0.0
+        self._xover_sub_boost_db: float = 0.0
         self._eq_preset_additive: bool = True
         self._eq_base_backups: dict[int, dict[str, Any]] = {}
         self._rc_last_cal_res: Any = None
@@ -591,6 +599,12 @@ class Bp1048FletApp:
                     tight=True,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
+                        ft.Button(
+                            "Barwa & Sub 2.1" + (" ▲" if self._show_tone_panel else " ▼"),
+                            bgcolor=T.ACCENT_PURPLE if self._show_tone_panel else T.BG_ELEVATED,
+                            color=T.TEXT_PRIMARY,
+                            on_click=lambda _: self._toggle_tone_panel(),
+                        ),
                         dd_builtin,
                         chk_add_preset,
                         *(
@@ -841,12 +855,273 @@ class Bp1048FletApp:
             else ft.Row(controls=[chart_card, filters_card], spacing=10, vertical_alignment=ft.CrossAxisAlignment.START, expand=True)
         )
 
+        tone_panel = self._build_tone_and_xover_panel() if self._show_tone_panel else None
+
         return ft.Column(
-            controls=[gains_bar, channel_bar, main_area],
+            controls=[gains_bar, channel_bar, *([tone_panel] if tone_panel else []), main_area],
             spacing=8,
             expand=True,
             scroll=ft.ScrollMode.AUTO if mobile else None,
         )
+
+    def _toggle_tone_panel(self) -> None:
+        self._show_tone_panel = not self._show_tone_panel
+        self._render_active_tab()
+        self.page.update()
+
+    def _build_tone_and_xover_panel(self) -> ft.Control:
+        """Compact Tone (Bass/Treble shelves with cutoff freq) + 2.1 Subwoofer Crossover (HP L/R + LP Mono)."""
+        lbl_bass = ft.Text(f"Bas: {self._tone_bass_db:+.1f} dB", size=12, weight=ft.FontWeight.W_600, width=92)
+        sl_bass = ft.Slider(
+            min=-12.0,
+            max=12.0,
+            divisions=48,
+            value=self._tone_bass_db,
+            width=180,
+            active_color=T.ACCENT_BLUE,
+            on_change=lambda e: (setattr(self, "_tone_bass_db", round(float(e.control.value), 1)), setattr(lbl_bass, "value", f"Bas: {self._tone_bass_db:+.1f} dB"), lbl_bass.update()),
+        )
+        pm_bass_hz, _ = _pm_control(
+            self._tone_bass_hz,
+            is_float=False,
+            min_val=35,
+            max_val=350,
+            step=5,
+            suffix=" Hz",
+            width=66,
+            on_change=lambda v: setattr(self, "_tone_bass_hz", int(v)),
+        )
+
+        lbl_treb = ft.Text(f"Wysokie: {self._tone_treble_db:+.1f} dB", size=12, weight=ft.FontWeight.W_600, width=108)
+        sl_treb = ft.Slider(
+            min=-12.0,
+            max=12.0,
+            divisions=48,
+            value=self._tone_treble_db,
+            width=180,
+            active_color=T.ACCENT_PURPLE,
+            on_change=lambda e: (setattr(self, "_tone_treble_db", round(float(e.control.value), 1)), setattr(lbl_treb, "value", f"Wysokie: {self._tone_treble_db:+.1f} dB"), lbl_treb.update()),
+        )
+        pm_treb_hz, _ = _pm_control(
+            self._tone_treble_hz,
+            is_float=False,
+            min_val=1500,
+            max_val=15000,
+            step=250,
+            suffix=" Hz",
+            width=72,
+            on_change=lambda v: setattr(self, "_tone_treble_hz", int(v)),
+        )
+
+        pm_xover_hz, _ = _pm_control(
+            self._xover_hz,
+            is_float=False,
+            min_val=40,
+            max_val=250,
+            step=5,
+            suffix=" Hz",
+            width=66,
+            on_change=lambda v: setattr(self, "_xover_hz", int(v)),
+        )
+        pm_sub_gain, _ = _pm_control(
+            self._xover_sub_gain_db,
+            is_float=True,
+            min_val=-12.0,
+            max_val=12.0,
+            step=0.5,
+            decimals=1,
+            suffix=" dB",
+            width=66,
+            on_change=lambda v: setattr(self, "_xover_sub_gain_db", float(v)),
+        )
+        pm_sub_boost, _ = _pm_control(
+            self._xover_sub_boost_db,
+            is_float=True,
+            min_val=0.0,
+            max_val=12.0,
+            step=0.5,
+            decimals=1,
+            suffix=" dB",
+            width=66,
+            on_change=lambda v: setattr(self, "_xover_sub_boost_db", float(v)),
+        )
+
+        return T.card(
+            padding=12,
+            content=ft.Column(
+                spacing=10,
+                controls=[
+                    ft.Text("Barwa bieżącego kanału (Bas / Wysokie — dodaje się do obecnego EQ, bez nadpisywania)", size=13, weight=ft.FontWeight.W_700),
+                    ft.Row(
+                        wrap=True,
+                        spacing=10,
+                        run_spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Row(spacing=4, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[lbl_bass, sl_bass, ft.Text("do:", size=11, color=T.TEXT_SECONDARY), pm_bass_hz]),
+                            ft.Row(spacing=4, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[lbl_treb, sl_treb, ft.Text("od:", size=11, color=T.TEXT_SECONDARY), pm_treb_hz]),
+                            ft.Button("Nałóż barwę", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.run_task(self._async_apply_tone_shelves)),
+                            ft.OutlinedButton("Zeruj barwę", on_click=lambda _: self._reset_tone_shelves()),
+                        ],
+                    ),
+                    ft.Divider(height=1, color=T.BORDER_SUBTLE),
+                    ft.Text("Zwrotnica 2.1 — Subwoofer (Mono): odcina bas z kolumn L/R (HP) i puszcza go tylko na Mono (LP + podbicie)", size=13, weight=ft.FontWeight.W_700),
+                    ft.Text(
+                        "Uwaga: filtr HP zakładany jest na Left EQ i Right EQ (nie na Main EQ), aby pełny bas dalej docierał do kanału Mono (subwoofera).",
+                        size=11,
+                        color=T.TEXT_SECONDARY,
+                    ),
+                    ft.Row(
+                        wrap=True,
+                        spacing=12,
+                        run_spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Row(spacing=4, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[ft.Text("Podział (Crossover):", size=12, color=T.TEXT_SECONDARY), pm_xover_hz]),
+                            ft.Row(spacing=4, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[ft.Text("Poziom Sub (Mono):", size=12, color=T.TEXT_SECONDARY), pm_sub_gain]),
+                            ft.Row(spacing=4, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[ft.Text("Podbicie Sub (LS):", size=12, color=T.TEXT_SECONDARY), pm_sub_boost]),
+                            ft.Button("Zastosuj zwrotnicę 2.1 (RAM)", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda _: self.page.run_task(self._async_apply_sub_crossover)),
+                            ft.OutlinedButton("Usuń HP/LP", on_click=lambda _: self.page.run_task(self._async_remove_sub_crossover)),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
+    async def _async_apply_tone_shelves(self) -> None:
+        if self.selected_eq_id is None or not self.eq_draft:
+            return
+        eid = self.selected_eq_id
+        if eid not in self._eq_base_backups:
+            self._eq_base_backups[eid] = copy.deepcopy(self.eq_draft)
+        base = copy.deepcopy(self._eq_base_backups[eid])
+        base_active = [proto.EqFilter.from_dict(f) for f in base.get("filters", []) if f.get("enabled")]
+
+        extra: list[proto.EqFilter] = []
+        if abs(self._tone_bass_db) >= 0.1:
+            extra.append(proto.EqFilter(True, "LS", self._tone_bass_hz, 0.707, self._tone_bass_db))
+        if abs(self._tone_treble_db) >= 0.1:
+            extra.append(proto.EqFilter(True, "HS", self._tone_treble_hz, 0.707, self._tone_treble_db))
+
+        combined = base_active + extra
+        base_pre = float(base.get("pre_gain_db", 0.0))
+
+        if len(combined) <= 10:
+            padded = [f.to_dict() for f in combined]
+            while len(padded) < 10:
+                padded.append({"enabled": False, "type": "PK", "freq_hz": 1000, "q": 0.707, "gain_db": 0.0})
+            self.eq_draft = {"enabled": True, "pre_gain_db": base_pre, "filters": padded, "_eid": eid}
+            self._render_active_tab()
+            self._toast(f"Nałożono barwę (Bas {self._tone_bass_db:+.1f} dB @ {self._tone_bass_hz} Hz, Wys {self._tone_treble_db:+.1f} dB @ {self._tone_treble_hz} Hz). Kliknij Zastosuj EQ!")
+            self.page.update()
+            return
+
+        self._toast("Łączenie barwy z istniejącymi filtrami (upchnięcie w 10 pasmach)...", T.ACCENT_AMBER)
+
+        def _fit() -> dict[str, Any]:
+            freqs = eq_opt.DEFAULT_FREQS
+            target = eq_opt.eval_filter_list_db(combined, 0.0, freqs)
+            st, _ = eq_opt.fit_peq_bank(target, freqs, max_bands=10, stop_tol_db=0.05)
+            st.pre_gain_db = base_pre
+            return st.to_dict()
+
+        merged = await asyncio.to_thread(_fit)
+        merged["_eid"] = eid
+        self.eq_draft = merged
+        self._render_active_tab()
+        self._toast("Nałożono barwę na obecne EQ! Kliknij 'Zastosuj EQ (RAM)', aby wysłać do wzmacniacza.")
+        self.page.update()
+
+    def _reset_tone_shelves(self) -> None:
+        self._tone_bass_db = 0.0
+        self._tone_treble_db = 0.0
+        self._restore_eq_base_backup()
+
+    async def _async_apply_sub_crossover(self) -> None:
+        """Apply 2.1 active crossover: HP on Left+Right (keeping calibration!), LP + gain/boost on Mono."""
+        if not self.full_state:
+            return
+        eqs = self._effects_by_type(proto.TYPE_EQ)
+        l_eff = next((e for e in eqs if "left" in e["name"].lower()), None)
+        r_eff = next((e for e in eqs if "right" in e["name"].lower()), None)
+        m_eff = next((e for e in eqs if "mono" in e["name"].lower()), None)
+        if not (l_eff and r_eff and m_eff):
+            self._toast("Nie znaleziono bloków Left / Right / Mono EQ w tym urządzeniu.", T.ACCENT_RED)
+            return
+
+        xover = int(self._xover_hz)
+        sub_gain = float(self._xover_sub_gain_db)
+        sub_boost = float(self._xover_sub_boost_db)
+        self._toast(f"Ustawianie zwrotnicy 2.1 @ {xover} Hz (HP na L+R, LP na Mono)...", T.ACCENT_AMBER)
+
+        def _apply() -> None:
+            hp_flt = proto.EqFilter(True, "HP", xover, 0.707, 0.0)
+            for eff in (l_eff, r_eff):
+                st_d = copy.deepcopy(eff["state"])
+                # Remove any previous HP crossover filter so repeated applies stay clean
+                flts = [proto.EqFilter.from_dict(f) for f in st_d.get("filters", []) if f.get("enabled") and f.get("type") != "HP"]
+                if len(flts) >= 10:
+                    # Refit existing PEQ filters into 9 bands so slot 10 holds the exact HP crossover!
+                    freqs = eq_opt.DEFAULT_FREQS
+                    target = eq_opt.eval_filter_list_db(flts, 0.0, freqs)
+                    fitted_9, _ = eq_opt.fit_peq_bank(target, freqs, max_bands=9, stop_tol_db=0.05)
+                    flts = [f for f in fitted_9.filters if f.enabled]
+                flts.append(hp_flt)
+                while len(flts) < 10:
+                    flts.append(proto.EqFilter(False, "PK", 1000, 0.707, 0.0))
+                new_st = proto.EqState(enabled=True, pre_gain_db=float(st_d.get("pre_gain_db", 0.0)), filters=flts[:10])
+                eff["state"] = self.device.write_eq(eff["effect_id"], new_st)
+
+            # Mono (subwoofer): LP @ xover + optional LS bass boost + PreGain level
+            mono_flts: list[proto.EqFilter] = [proto.EqFilter(True, "LP", xover, 0.707, 0.0)]
+            if sub_boost >= 0.1:
+                mono_flts.append(proto.EqFilter(True, "LS", max(40, int(xover * 0.75)), 0.707, sub_boost))
+            while len(mono_flts) < 10:
+                mono_flts.append(proto.EqFilter(False, "PK", 1000, 0.707, 0.0))
+            mono_st = proto.EqState(enabled=True, pre_gain_db=sub_gain, filters=mono_flts)
+            m_eff["state"] = self.device.write_eq(m_eff["effect_id"], mono_st)
+
+        try:
+            await asyncio.to_thread(_apply)
+            self.eq_draft = None
+            self._render_active_tab()
+            self._toast(f"Zwrotnica 2.1 aktywna @ {xover} Hz! Bas odcięty na L+R (HP) i skierowany na Mono (LP, {sub_gain:+.1f} dB).")
+            self.page.update()
+        except Exception as exc:
+            self._toast(f"Błąd zwrotnicy 2.1: {exc}", T.ACCENT_RED)
+
+    async def _async_remove_sub_crossover(self) -> None:
+        if not self.full_state:
+            return
+        eqs = self._effects_by_type(proto.TYPE_EQ)
+        l_eff = next((e for e in eqs if "left" in e["name"].lower()), None)
+        r_eff = next((e for e in eqs if "right" in e["name"].lower()), None)
+        m_eff = next((e for e in eqs if "mono" in e["name"].lower()), None)
+
+        def _clear() -> None:
+            for eff in (l_eff, r_eff):
+                if not eff:
+                    continue
+                st_d = copy.deepcopy(eff["state"])
+                for f in st_d.get("filters", []):
+                    if f.get("type") == "HP":
+                        f["enabled"] = False
+                eff["state"] = self.device.write_eq(eff["effect_id"], proto.EqState.from_dict(st_d))
+            if m_eff:
+                st_d = copy.deepcopy(m_eff["state"])
+                for f in st_d.get("filters", []):
+                    if f.get("type") == "LP":
+                        f["enabled"] = False
+                m_eff["state"] = self.device.write_eq(m_eff["effect_id"], proto.EqState.from_dict(st_d))
+
+        try:
+            await asyncio.to_thread(_clear)
+            self.eq_draft = None
+            self._render_active_tab()
+            self._toast("Usunięto filtry zwrotnicy HP (L/R) i LP (Mono).")
+            self.page.update()
+        except Exception as exc:
+            self._toast(f"Błąd usuwania zwrotnicy: {exc}", T.ACCENT_RED)
 
     def _select_eq_channel(self, eid: int) -> None:
         self.selected_eq_id = eid
