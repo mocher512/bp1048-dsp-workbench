@@ -91,6 +91,19 @@ def _pm_control(
             txt.value = fmt(state["val"])
             txt.update()
 
+    def on_typing(_e: Any) -> None:
+        raw = (txt.value or "").replace(suffix, "").replace(",", ".").strip()
+        if not raw or raw in ("-", "+", ".", "-.", "+."):
+            return
+        try:
+            parsed = float(raw)
+            if min_val <= parsed <= max_val:
+                state["val"] = round(parsed, decimals) if is_float else int(round(parsed))
+                on_change(state["val"])
+        except ValueError:
+            pass
+
+    txt.on_change = on_typing
     txt.on_submit = on_submit
     txt.on_blur = on_submit
 
@@ -2838,7 +2851,7 @@ class Bp1048FletApp:
         pm_q, _ = _pm_control(1.414, is_float=True, min_val=0.05, max_val=30.0, step=0.001, decimals=3, width=74, on_change=_on_q_add)
         pm_g, _ = _pm_control(-3.0, is_float=True, min_val=-24.0, max_val=24.0, step=0.01, decimals=2, suffix=" dB", width=74, on_change=lambda v: f_state.__setitem__("gain_db", float(v)))
 
-        async def _apply(_e: Any) -> None:
+        async def _apply(_e: Any, send_to_dsp: bool = True) -> None:
             self.page.pop_dialog()
             new_flt = proto.EqFilter(True, f_state["type"], f_state["freq_hz"], f_state["q"], f_state["gain_db"])
             if active_cnt < 10:
@@ -2847,8 +2860,11 @@ class Bp1048FletApp:
                         self.eq_draft["filters"][i] = new_flt.to_dict()
                         break
                 self.eq_draft["enabled"] = True
+                if send_to_dsp and self.device.connected:
+                    await self._async_apply_eq()
+                    return
                 self._render_active_tab()
-                self._toast("Dodano filtr w wolny slot.")
+                self._toast("Dodano filtr w wolny slot (kliknij 'Zastosuj EQ (RAM)', aby wysłać do DSP).")
                 self.page.update()
                 return
 
@@ -2865,8 +2881,12 @@ class Bp1048FletApp:
             fitted_dict, rmse = await asyncio.to_thread(_fit)
             fitted_dict["_eid"] = self.selected_eq_id
             self.eq_draft = fitted_dict
+            if send_to_dsp and self.device.connected:
+                await self._async_apply_eq()
+                self._toast(f"Upchnięto 11 filtrów w 10 pasmach (RMSE={rmse:.2f} dB) i wysłano do DSP (RAM)!")
+                return
             self._render_active_tab()
-            self._toast(f"Upchnięto 11 filtrów w 10 pasmach (RMSE={rmse:.2f} dB). Kliknij Zastosuj EQ do DSP.")
+            self._toast(f"Upchnięto 11 filtrów w 10 pasmach (RMSE={rmse:.2f} dB). Kliknij 'Zastosuj EQ (RAM)'.")
             self.page.update()
 
         dlg = ft.AlertDialog(
@@ -2884,7 +2904,8 @@ class Bp1048FletApp:
             ),
             actions=[
                 ft.TextButton("Anuluj", on_click=lambda _: self.page.pop_dialog()),
-                ft.Button("Dodaj", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda e: self.page.run_task(_apply, e)),
+                ft.OutlinedButton("Tylko podgląd", on_click=lambda e: self.page.run_task(_apply, e, False)),
+                ft.Button("Dodaj i wyślij do DSP", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda e: self.page.run_task(_apply, e, True)),
             ],
         )
         self.page.show_dialog(dlg)
