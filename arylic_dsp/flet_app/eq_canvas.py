@@ -97,7 +97,7 @@ class PeqCanvasChart:
     ) -> None:
         self._w = float(width)
         self._h = float(height)
-        self._pad_l, self._pad_r, self._pad_t, self._pad_b = 40.0, 14.0, 22.0, 24.0
+        self._pad_l, self._pad_r, self._pad_t, self._pad_b = 42.0, 18.0, 24.0, 32.0
         self._state: dict[str, Any] | None = None
         self._overlays: list[tuple[str, str, bool, list[dict[str, Any]]]] = []
         self._drag_idx: int | None = None
@@ -215,9 +215,10 @@ class PeqCanvasChart:
 
     def redraw(self) -> None:
         shapes: list[cv.Shape] = []
-        grid_paint = ft.Paint(color="#1F2433", stroke_width=1, style=ft.PaintingStyle.STROKE)
-        zero_paint = ft.Paint(color="#475069", stroke_width=1.3, style=ft.PaintingStyle.STROKE)
-        lbl_style = ft.TextStyle(color=T.TEXT_MUTED, size=10)
+        grid_paint = ft.Paint(color="#23293A", stroke_width=1, style=ft.PaintingStyle.STROKE)
+        zero_paint = ft.Paint(color="#525D78", stroke_width=1.4, style=ft.PaintingStyle.STROKE)
+        lbl_style = ft.TextStyle(color="#CBD5E1", size=11, weight=ft.FontWeight.W_600)
+        axis_style = ft.TextStyle(color="#94A3B8", size=10, weight=ft.FontWeight.W_600)
 
         # Horizontal dB grid
         for db in range(-20, 21, 5):
@@ -229,15 +230,20 @@ class PeqCanvasChart:
                 )
             )
             shapes.append(
-                cv.Text(4, y - 6, f"+{db}" if db > 0 else str(db), style=lbl_style)
+                cv.Text(4, y - 7, f"+{db}" if db > 0 else str(db), style=axis_style)
             )
 
-        # Vertical frequency grid
-        for freq in (20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000):
+        # Vertical frequency grid + clear OX frequency labels
+        ox_freqs = (20, 30, 50, 100, 200, 300, 500, 1000, 2000, 3000, 5000, 10000, 20000)
+        for freq in ox_freqs:
             x = self._x_of(freq)
             shapes.append(cv.Line(x, self._pad_t, x, self._h - self._pad_b, paint=grid_paint))
+            if self._w < 460 and freq in (30, 300, 3000):
+                continue
             lbl = f"{freq // 1000}k" if freq >= 1000 else str(freq)
-            shapes.append(cv.Text(x - 10, self._h - 18, lbl, style=lbl_style))
+            x_off = -12 if freq >= 10000 else (-8 if freq >= 100 else -6)
+            shapes.append(cv.Text(max(self._pad_l - 6, min(self._w - 28, x + x_off)), self._h - self._pad_b + 7, lbl, style=lbl_style))
+        shapes.append(cv.Text(self._w - 22, self._h - self._pad_b + 7, "Hz", style=axis_style))
 
         if not self._state:
             self.canvas.shapes = shapes
@@ -247,31 +253,26 @@ class PeqCanvasChart:
                 pass
             return
 
-        steps = 160
+        # High-resolution 512-point log-spaced curve (silky smooth even for sharp high-Q peaks!)
+        steps = 512
         freqs = [F_MIN * ((F_MAX / F_MIN) ** (i / steps)) for i in range(steps + 1)]
 
-        # Overlay curves (Main EQ, Main + Channel sum, etc.)
+        # Overlay curves — ALWAYS solid crisp lines in distinct colors (never dashed!)
         legend_x = self._pad_l + 6
-        for label, color_hex, dashed, states_to_sum in self._overlays:
+        for label, color_hex, _dashed, states_to_sum in self._overlays:
             pts = [
                 (self._x_of(f), self._y_of(sum(eval_eq_state_at(s, f) for s in states_to_sum)))
                 for f in freqs
             ]
-            if dashed:
-                # Draw clean dashed segments
-                opaint = ft.Paint(color=color_hex, stroke_width=1.8, style=ft.PaintingStyle.STROKE)
-                for i in range(0, len(pts) - 1, 2):
-                    shapes.append(cv.Line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], paint=opaint))
-            else:
-                elems = [cv.Path.MoveTo(pts[0][0], pts[0][1])] + [cv.Path.LineTo(x, y) for x, y in pts[1:]]
-                shapes.append(
-                    cv.Path(
-                        elements=elems,
-                        paint=ft.Paint(color=color_hex, stroke_width=2.0, style=ft.PaintingStyle.STROKE),
-                    )
+            elems = [cv.Path.MoveTo(pts[0][0], pts[0][1])] + [cv.Path.LineTo(x, y) for x, y in pts[1:]]
+            shapes.append(
+                cv.Path(
+                    elements=elems,
+                    paint=ft.Paint(color=color_hex, stroke_width=2.0, style=ft.PaintingStyle.STROKE),
                 )
-            shapes.append(cv.Text(legend_x, 4, ("┄ " if dashed else "━ ") + label, style=ft.TextStyle(color=color_hex, size=10, weight=ft.FontWeight.W_600)))
-            legend_x += len(label) * 6.5 + 26
+            )
+            shapes.append(cv.Text(legend_x, 4, "━ " + label, style=ft.TextStyle(color=color_hex, size=11, weight=ft.FontWeight.W_600)))
+            legend_x += len(label) * 6.8 + 26
 
         # Primary channel curve
         enabled = bool(self._state.get("enabled", False))
@@ -282,11 +283,11 @@ class PeqCanvasChart:
         shapes.append(
             cv.Path(
                 elements=elems,
-                paint=ft.Paint(color=curve_color, stroke_width=2.5, style=ft.PaintingStyle.STROKE),
+                paint=ft.Paint(color=curve_color, stroke_width=2.6, style=ft.PaintingStyle.STROKE),
             )
         )
         shapes.append(
-            cv.Text(legend_x, 4, "━ Bieżący kanał (przeciągnij punkty)", style=ft.TextStyle(color=curve_color, size=10, weight=ft.FontWeight.W_600))
+            cv.Text(legend_x, 4, "━ Bieżący kanał (przeciągnij punkty)", style=ft.TextStyle(color=curve_color, size=11, weight=ft.FontWeight.W_600))
         )
 
         # Draggable filter handles

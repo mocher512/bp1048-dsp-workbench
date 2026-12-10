@@ -34,10 +34,33 @@ FILTER_LABELS = {
 }
 
 
-def _q_to_oct(q: float) -> float:
-    """Convert filter Q factor to bandwidth in octaves."""
-    q_safe = max(0.05, float(q))
+SQRT2 = math.sqrt(2.0)
+
+
+def _q_to_oct(q_dsp: float) -> float:
+    """Convert BP1048 RBJ Q factor to bandwidth in octaves."""
+    q_safe = max(0.05, float(q_dsp))
     return (2.0 / math.log(2.0)) * math.asinh(1.0 / (2.0 * q_safe))
+
+
+def _dsp_q_to_ff(q_dsp: float, ftype: str) -> float:
+    """Convert BP1048 RBJ Q -> FabFilter Pro-Q scale (PK: 1.0 = 1 oct, LS/HS: 1.0 = flat Butterworth)."""
+    ft_u = str(ftype).upper()
+    if ft_u in ("LS", "HS"):
+        return round(max(0.05, float(q_dsp)) * SQRT2, 3)
+    if ft_u in ("LP", "HP"):
+        return round(max(0.05, float(q_dsp)), 3)
+    return round(max(0.05, float(q_dsp)) / SQRT2, 3)
+
+
+def _ff_q_to_dsp(q_ff: float, ftype: str) -> float:
+    """Convert FabFilter Pro-Q scale -> BP1048 RBJ Q for hardware DSP & biquad math."""
+    ft_u = str(ftype).upper()
+    if ft_u in ("LS", "HS"):
+        return round(max(0.05, min(30.0, float(q_ff) / SQRT2)), 4)
+    if ft_u in ("LP", "HP"):
+        return round(max(0.05, min(30.0, float(q_ff))), 4)
+    return round(max(0.05, min(30.0, float(q_ff) * SQRT2)), 4)
 
 
 def _pm_control(
@@ -228,6 +251,7 @@ class Bp1048FletApp:
             border_color=T.BORDER_SUBTLE,
             border_radius=10,
             hint_text="Preset DSP",
+            on_select=lambda _e: self.page.run_task(self._async_load_preset),
         )
 
         self.nav_pills_row = ft.Row(spacing=6, tight=True)
@@ -728,8 +752,9 @@ class Bp1048FletApp:
                     no_gain = flt["type"] in ("LP", "HP", "BP", "NH")
                     gain_txt = "—" if no_gain else f"{float(flt['gain_db']):+.2f} dB"
                     type_lbl = FILTER_LABELS.get(flt["type"], flt["type"])
-                    q_val = float(flt["q"])
-                    summary = f"{type_lbl}  •  {int(flt['freq_hz'])} Hz  •  Q {q_val:.3f} ({_q_to_oct(q_val):.2f} oct)  •  {gain_txt}"
+                    q_dsp = float(flt["q"])
+                    q_ff = _dsp_q_to_ff(q_dsp, flt["type"])
+                    summary = f"{type_lbl}  •  {int(flt['freq_hz'])} Hz  •  Q {q_ff:.3f} ({_q_to_oct(q_dsp):.2f} oct)  •  {gain_txt}"
                     filter_rows.append(
                         ft.Container(
                             padding=ft.Padding.symmetric(horizontal=8, vertical=6),
@@ -784,28 +809,31 @@ class Bp1048FletApp:
                     width=60,
                     on_change=lambda v, r=idx: self._on_filter_edit(r, "freq_hz", int(v)),
                 )
+                q_dsp_init = float(flt["q"])
+                q_ff_init = _dsp_q_to_ff(q_dsp_init, flt["type"])
                 lbl_oct = ft.Text(
-                    f"{_q_to_oct(float(flt['q'])):.2f} oct",
+                    f"{_q_to_oct(q_dsp_init):.2f} oct",
                     width=48,
                     size=10,
                     color=T.TEXT_SECONDARY,
                     text_align=ft.TextAlign.CENTER,
                 )
 
-                def _on_q_change(v: float | int, r: int = idx, lo: ft.Text = lbl_oct) -> None:
-                    lo.value = f"{_q_to_oct(float(v)):.2f} oct"
+                def _on_q_change(v: float | int, r: int = idx, lo: ft.Text = lbl_oct, ft_code: str = flt["type"]) -> None:
+                    q_dsp_new = _ff_q_to_dsp(float(v), ft_code)
+                    lo.value = f"{_q_to_oct(q_dsp_new):.2f} oct"
                     try:
                         lo.update()
                     except Exception:
                         pass
-                    self._on_filter_edit(r, "q", float(v))
+                    self._on_filter_edit(r, "q", q_dsp_new)
 
                 pm_q, _ = _pm_control(
-                    float(flt["q"]),
+                    q_ff_init,
                     is_float=True,
                     min_val=0.05,
-                    max_val=30.0,
-                    step=0.001,
+                    max_val=25.0,
+                    step=0.05,
                     decimals=3,
                     width=56,
                     on_change=_on_q_change,
@@ -1273,8 +1301,12 @@ class Bp1048FletApp:
         if not self._eq_preset_additive or not self.eq_draft:
             self.eq_draft = copy.deepcopy(preset_eq)
             self.eq_draft["_eid"] = self.selected_eq_id
+            if self.device.connected:
+                await self._async_apply_eq()
+                self._toast(f"✓ OK — Wgrano styl '{pname}' do RAM Arylica!", T.ACCENT_GREEN)
+                return
             self._render_active_tab()
-            self._toast(f"Załadowano preset EQ '{pname}' (tryb nadpisania — kliknij Zastosuj EQ).")
+            self._toast(f"Załadowano styl '{pname}' (tryb offline).")
             self.page.update()
             return
 
@@ -1294,8 +1326,12 @@ class Bp1048FletApp:
             while len(padded) < 10:
                 padded.append({"enabled": False, "type": "PK", "freq_hz": 1000, "q": 0.707, "gain_db": 0.0})
             self.eq_draft = {"enabled": True, "pre_gain_db": new_pre, "filters": padded, "_eid": eid}
+            if self.device.connected:
+                await self._async_apply_eq()
+                self._toast(f"✓ OK — Dodano styl '{pname}' ({len(combined)}/10 filtrów) i wysłano do RAM Arylica!", T.ACCENT_GREEN)
+                return
             self._render_active_tab()
-            self._toast(f"Dodano styl '{pname}' do obecnego EQ ({len(combined)}/10 filtrów). Kliknij Zastosuj EQ!")
+            self._toast(f"Dodano styl '{pname}' do obecnego EQ ({len(combined)}/10 filtrów).")
             self.page.update()
             return
 
@@ -1313,8 +1349,12 @@ class Bp1048FletApp:
         merged_dict, rmse = await asyncio.to_thread(_merge_fit)
         merged_dict["_eid"] = eid
         self.eq_draft = merged_dict
+        if self.device.connected:
+            await self._async_apply_eq()
+            self._toast(f"✓ OK — Dodano styl '{pname}' (RMSE={rmse:.2f} dB) i wysłano do RAM Arylica!", T.ACCENT_GREEN)
+            return
         self._render_active_tab()
-        self._toast(f"Dodano styl '{pname}' na wierzch obecnego EQ (dopasowanie RMSE={rmse:.2f} dB). Kliknij Zastosuj EQ!")
+        self._toast(f"Dodano styl '{pname}' na wierzch obecnego EQ (dopasowanie RMSE={rmse:.2f} dB).")
         self.page.update()
 
     def _restore_eq_base_backup(self) -> None:
@@ -1342,18 +1382,21 @@ class Bp1048FletApp:
             options=[ft.DropdownOption(key=c, text=FILTER_LABELS[c]) for c in FILTER_CODES],
             on_select=lambda e: cur.__setitem__("type", str(e.control.value)),
         )
-        lbl_oct_dlg = ft.Text(f"({_q_to_oct(float(cur['q'])):.2f} oct)", size=12, color=T.TEXT_SECONDARY)
+        q_dsp_cur = float(cur["q"])
+        q_ff_cur = _dsp_q_to_ff(q_dsp_cur, cur["type"])
+        lbl_oct_dlg = ft.Text(f"({_q_to_oct(q_dsp_cur):.2f} oct • FF Q)", size=12, color=T.TEXT_SECONDARY)
 
         def _on_q_dlg(v: float | int) -> None:
-            cur["q"] = float(v)
-            lbl_oct_dlg.value = f"({_q_to_oct(float(v)):.2f} oct)"
+            q_dsp_new = _ff_q_to_dsp(float(v), cur["type"])
+            cur["q"] = q_dsp_new
+            lbl_oct_dlg.value = f"({_q_to_oct(q_dsp_new):.2f} oct • FF Q)"
             try:
                 lbl_oct_dlg.update()
             except Exception:
                 pass
 
         pm_f, _ = _pm_control(int(cur["freq_hz"]), is_float=False, min_val=10, max_val=24000, step=1, suffix=" Hz", width=86, on_change=lambda v: cur.__setitem__("freq_hz", int(v)))
-        pm_q, _ = _pm_control(float(cur["q"]), is_float=True, min_val=0.05, max_val=30.0, step=0.001, decimals=3, width=86, on_change=_on_q_dlg)
+        pm_q, _ = _pm_control(q_ff_cur, is_float=True, min_val=0.05, max_val=25.0, step=0.05, decimals=3, width=86, on_change=_on_q_dlg)
         pm_g, _ = _pm_control(float(cur["gain_db"]), is_float=True, min_val=-24.0, max_val=24.0, step=0.01, decimals=2, suffix=" dB", width=86, on_change=lambda v: cur.__setitem__("gain_db", float(v)))
 
         def _save(_e: Any) -> None:
@@ -2774,9 +2817,11 @@ class Bp1048FletApp:
             return
         try:
             data = preset_mgr.load_user_preset(path)
+            pname = data.get("preset_name", Path(path).stem)
+            self._toast(f"Ładowanie presetu '{pname}' do Arylica...", T.ACCENT_AMBER)
             count = await asyncio.to_thread(self.device.apply_effects_snapshot, data.get("effects", []))
             await self._async_load_state()
-            self._toast(f"Wczytano preset '{data.get('preset_name', Path(path).stem)}' ({count} bloków).")
+            self._toast(f"✓ OK — Załadowano preset '{pname}' do Arylica ({count} bloków)!", T.ACCENT_GREEN)
         except Exception as exc:
             self._toast(f"Błąd presetu: {exc}", T.ACCENT_RED)
 
@@ -2828,66 +2873,78 @@ class Bp1048FletApp:
         if not self.eq_draft:
             return
         active_cnt = sum(1 for f in self.eq_draft["filters"] if f.get("enabled"))
-        f_state = {"type": "PK", "freq_hz": 1000, "q": 1.414, "gain_db": -3.0}
+        # FabFilter Q scale: Q=1.000 -> 1.00 oct for PK (and flat Butterworth for LS/HS)
+        f_state = {"type": "PK", "freq_hz": 1000, "q_ff": 1.0, "gain_db": -3.0}
+
+        lbl_oct_add = ft.Text(f"({_q_to_oct(_ff_q_to_dsp(1.0, 'PK')):.2f} oct • FF Q)", size=12, color=T.TEXT_SECONDARY)
+
+        def _update_oct_lbl() -> None:
+            q_dsp = _ff_q_to_dsp(float(f_state["q_ff"]), str(f_state["type"]))
+            lbl_oct_add.value = f"({_q_to_oct(q_dsp):.2f} oct • FF Q)"
+            try:
+                lbl_oct_add.update()
+            except Exception:
+                pass
 
         dd_t = ft.Dropdown(
             value="PK",
             width=190,
             dense=True,
             options=[ft.DropdownOption(key=c, text=FILTER_LABELS[c]) for c in FILTER_CODES],
-            on_select=lambda e: f_state.__setitem__("type", str(e.control.value)),
+            on_select=lambda e: (f_state.__setitem__("type", str(e.control.value)), _update_oct_lbl()),
         )
-        lbl_oct_add = ft.Text(f"({_q_to_oct(1.414):.2f} oct)", size=12, color=T.TEXT_SECONDARY)
 
         def _on_q_add(v: float | int) -> None:
-            f_state["q"] = float(v)
-            lbl_oct_add.value = f"({_q_to_oct(float(v)):.2f} oct)"
-            try:
-                lbl_oct_add.update()
-            except Exception:
-                pass
+            f_state["q_ff"] = float(v)
+            _update_oct_lbl()
 
         pm_f, _ = _pm_control(1000, is_float=False, min_val=10, max_val=24000, step=1, suffix=" Hz", width=74, on_change=lambda v: f_state.__setitem__("freq_hz", int(v)))
-        pm_q, _ = _pm_control(1.414, is_float=True, min_val=0.05, max_val=30.0, step=0.001, decimals=3, width=74, on_change=_on_q_add)
+        pm_q, _ = _pm_control(1.0, is_float=True, min_val=0.05, max_val=25.0, step=0.05, decimals=3, width=74, on_change=_on_q_add)
         pm_g, _ = _pm_control(-3.0, is_float=True, min_val=-24.0, max_val=24.0, step=0.01, decimals=2, suffix=" dB", width=74, on_change=lambda v: f_state.__setitem__("gain_db", float(v)))
 
-        async def _apply(_e: Any, send_to_dsp: bool = True) -> None:
+        async def _apply(send_to_dsp: bool = True) -> None:
             self.page.pop_dialog()
-            new_flt = proto.EqFilter(True, f_state["type"], f_state["freq_hz"], f_state["q"], f_state["gain_db"])
-            if active_cnt < 10:
-                for i, f in enumerate(self.eq_draft["filters"]):
-                    if not f.get("enabled"):
-                        self.eq_draft["filters"][i] = new_flt.to_dict()
-                        break
-                self.eq_draft["enabled"] = True
+            try:
+                q_dsp = _ff_q_to_dsp(float(f_state["q_ff"]), str(f_state["type"]))
+                new_flt = proto.EqFilter(True, str(f_state["type"]), int(f_state["freq_hz"]), q_dsp, float(f_state["gain_db"]))
+                cur_active = sum(1 for f in self.eq_draft["filters"] if f.get("enabled"))
+                if cur_active < 10:
+                    for i, f in enumerate(self.eq_draft["filters"]):
+                        if not f.get("enabled"):
+                            self.eq_draft["filters"][i] = new_flt.to_dict()
+                            break
+                    self.eq_draft["enabled"] = True
+                    if send_to_dsp and self.device.connected:
+                        await self._async_apply_eq()
+                        return
+                    self._render_active_tab()
+                    self._toast("Dodano filtr w wolny slot (kliknij 'Zastosuj EQ (RAM)', aby wysłać do DSP).")
+                    self.page.update()
+                    return
+
+                self._toast("Przeliczanie 11 filtrów w limicie 10 pasm...", T.ACCENT_AMBER)
+
+                def _fit() -> tuple[dict[str, Any], float]:
+                    all_11 = [proto.EqFilter.from_dict(f) for f in self.eq_draft["filters"] if f.get("enabled")] + [new_flt]
+                    freqs = eq_opt.DEFAULT_FREQS
+                    target = eq_opt.eval_filter_list_db(all_11, 0.0, freqs)
+                    st, curve = eq_opt.fit_peq_bank(target, freqs, max_bands=10, stop_tol_db=0.05)
+                    st.pre_gain_db = float(self.eq_draft.get("pre_gain_db", 0.0))
+                    rmse = float(((curve - target) ** 2).mean() ** 0.5)
+                    return st.to_dict(), rmse
+
+                fitted_dict, rmse = await asyncio.to_thread(_fit)
+                fitted_dict["_eid"] = self.selected_eq_id
+                self.eq_draft = fitted_dict
                 if send_to_dsp and self.device.connected:
                     await self._async_apply_eq()
+                    self._toast(f"✓ OK — Upchnięto 11 filtrów w 10 pasmach (RMSE={rmse:.2f} dB) i wysłano do DSP!")
                     return
                 self._render_active_tab()
-                self._toast("Dodano filtr w wolny slot (kliknij 'Zastosuj EQ (RAM)', aby wysłać do DSP).")
+                self._toast(f"Upchnięto 11 filtrów w 10 pasmach (RMSE={rmse:.2f} dB). Kliknij 'Zastosuj EQ (RAM)'.")
                 self.page.update()
-                return
-
-            self._toast("Przeliczanie 11 filtrów w limicie 10 pasm...", T.ACCENT_AMBER)
-            def _fit() -> tuple[dict[str, Any], float]:
-                all_11 = [proto.EqFilter.from_dict(f) for f in self.eq_draft["filters"] if f.get("enabled")] + [new_flt]
-                freqs = eq_opt.DEFAULT_FREQS
-                target = eq_opt.eval_filter_list_db(all_11, 0.0, freqs)
-                st, curve = eq_opt.fit_peq_bank(target, freqs, max_bands=10, stop_tol_db=0.05)
-                st.pre_gain_db = float(self.eq_draft.get("pre_gain_db", 0.0))
-                rmse = float(((curve - target) ** 2).mean() ** 0.5)
-                return st.to_dict(), rmse
-
-            fitted_dict, rmse = await asyncio.to_thread(_fit)
-            fitted_dict["_eid"] = self.selected_eq_id
-            self.eq_draft = fitted_dict
-            if send_to_dsp and self.device.connected:
-                await self._async_apply_eq()
-                self._toast(f"Upchnięto 11 filtrów w 10 pasmach (RMSE={rmse:.2f} dB) i wysłano do DSP (RAM)!")
-                return
-            self._render_active_tab()
-            self._toast(f"Upchnięto 11 filtrów w 10 pasmach (RMSE={rmse:.2f} dB). Kliknij 'Zastosuj EQ (RAM)'.")
-            self.page.update()
+            except Exception as exc:
+                self._toast(f"Błąd dodawania filtra: {exc}", T.ACCENT_RED)
 
         dlg = ft.AlertDialog(
             title=ft.Text("Dodaj filtr (upchnij w 10 pasmach)" if active_cnt >= 10 else "Dodaj filtr"),
@@ -2898,14 +2955,14 @@ class Bp1048FletApp:
                     ft.Text("Wszystkie 10 pasm zajęte — krzywa 11 filtrów zostanie przeliczona do 10 pasm." if active_cnt >= 10 else f"Aktywnych pasm: {active_cnt}/10", size=12, color=T.ACCENT_AMBER if active_cnt >= 10 else T.TEXT_SECONDARY),
                     ft.Row(controls=[ft.Text("Typ:", width=90), dd_t]),
                     ft.Row(controls=[ft.Text("Częstotliwość:", width=90), pm_f]),
-                    ft.Row(controls=[ft.Text("Q / Oktawy:", width=90), pm_q, lbl_oct_add], spacing=6),
+                    ft.Row(controls=[ft.Text("Q (FabFilter):", width=90), pm_q, lbl_oct_add], spacing=6),
                     ft.Row(controls=[ft.Text("Gain:", width=90), pm_g]),
                 ],
             ),
             actions=[
                 ft.TextButton("Anuluj", on_click=lambda _: self.page.pop_dialog()),
-                ft.OutlinedButton("Tylko podgląd", on_click=lambda e: self.page.run_task(_apply, e, False)),
-                ft.Button("Dodaj i wyślij do DSP", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda e: self.page.run_task(_apply, e, True)),
+                ft.OutlinedButton("Tylko podgląd", on_click=lambda _e: self.page.run_task(_apply, False)),
+                ft.Button("Dodaj i wyślij do DSP", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda _e: self.page.run_task(_apply, True)),
             ],
         )
         self.page.show_dialog(dlg)

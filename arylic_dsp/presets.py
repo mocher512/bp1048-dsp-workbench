@@ -23,6 +23,13 @@ def _make_eq(pre_gain: float, bands: list[tuple[str, int, float, float]]) -> dic
 
 # Built-in EQ curve presets (compatible with ACPWorkbench style)
 BUILTIN_EQ_PRESETS: dict[str, dict[str, Any]] = {
+    "Harman (Pokój / In-Room)": _make_eq(
+        -3.0,
+        [
+            ("LS", 105, 0.707, 3.0),
+            ("HS", 6000, 0.707, -1.5),
+        ],
+    ),
     "Flat (Płaski)": _make_eq(0.0, []),
     "Bass Boost": _make_eq(
         -3.0,
