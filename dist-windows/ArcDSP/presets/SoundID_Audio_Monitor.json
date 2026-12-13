@@ -1,0 +1,716 @@
+{
+  "preset_name": "SoundID Audio Monitor (Main+L+R)",
+  "effects": [
+    {
+      "index": 0,
+      "effect_id": 129,
+      "effect_id_hex": "0x81",
+      "effect_type": 15,
+      "effect_type_hex": "0x000F",
+      "raw_name": "1:Pre Gain",
+      "group": 1,
+      "name": "Pre Gain",
+      "state": {
+        "enabled": true,
+        "mute": false,
+        "gain_raw": 1128,
+        "gain_db": -8.82
+      }
+    },
+    {
+      "index": 1,
+      "effect_id": 130,
+      "effect_id_hex": "0x82",
+      "effect_type": 4,
+      "effect_type_hex": "0x0004",
+      "raw_name": "1:Main EQ",
+      "group": 1,
+      "name": "Main EQ",
+      "state": {
+        "enabled": true,
+        "pre_gain_db": 0.0,
+        "active_count": 10,
+        "filters": [
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 44,
+            "q": 2.914,
+            "gain_db": 2.96
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 71,
+            "q": 1.446,
+            "gain_db": 11.53
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 120,
+            "q": 2.465,
+            "gain_db": -6.84
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 139,
+            "q": 0.821,
+            "gain_db": -11.45
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 280,
+            "q": 10.359,
+            "gain_db": -1.33
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 626,
+            "q": 3.348,
+            "gain_db": 3.06
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 1058,
+            "q": 2.144,
+            "gain_db": 4.24
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 1215,
+            "q": 4.654,
+            "gain_db": 2.97
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 1313,
+            "q": 1.327,
+            "gain_db": -4.27
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 14421,
+            "q": 0.727,
+            "gain_db": 3.29
+          }
+        ]
+      }
+    },
+    {
+      "index": 2,
+      "effect_id": 131,
+      "effect_id_hex": "0x83",
+      "effect_type": 30,
+      "effect_type_hex": "0x001E",
+      "raw_name": "1:MV3D Plus",
+      "group": 1,
+      "name": "MV3D Plus",
+      "state": {
+        "enabled": false,
+        "intensity": 85
+      }
+    },
+    {
+      "index": 3,
+      "effect_id": 132,
+      "effect_id_hex": "0x84",
+      "effect_type": 13,
+      "effect_type_hex": "0x000D",
+      "raw_name": "1:Virtual BASS",
+      "group": 1,
+      "name": "Virtual BASS",
+      "state": {
+        "enabled": false,
+        "cutoff_hz": 50,
+        "intensity": 30,
+        "enhanced": false
+      }
+    },
+    {
+      "index": 4,
+      "effect_id": 133,
+      "effect_id_hex": "0x85",
+      "effect_type": 28,
+      "effect_type_hex": "0x001C",
+      "raw_name": "1:Stereo Widen",
+      "group": 1,
+      "name": "Stereo Widen",
+      "state": {
+        "enabled": false,
+        "width": 0
+      }
+    },
+    {
+      "index": 5,
+      "effect_id": 134,
+      "effect_id_hex": "0x86",
+      "effect_type": 25,
+      "effect_type_hex": "0x0019",
+      "raw_name": "1:Harmonic Exciter",
+      "group": 1,
+      "name": "Harmonic Exciter",
+      "state": {
+        "enabled": false,
+        "f_cut_hz": 1000,
+        "dry": 100,
+        "wet": 100
+      }
+    },
+    {
+      "index": 6,
+      "effect_id": 135,
+      "effect_id_hex": "0x87",
+      "effect_type": 2,
+      "effect_type_hex": "0x0002",
+      "raw_name": "1:DRC",
+      "group": 1,
+      "name": "DRC",
+      "state": {
+        "enabled": false,
+        "crossover_hz": 300,
+        "mode": 0,
+        "q_lp": 0.707,
+        "q_hp": 0.707,
+        "thresholds_db": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "ratios": [
+          100,
+          100,
+          100
+        ],
+        "attacks_ms": [
+          1,
+          1,
+          1
+        ],
+        "releases_ms": [
+          1000,
+          1000,
+          1000
+        ],
+        "pregain_lower_db": 0.0,
+        "pregain_upper_db": 0.0
+      }
+    },
+    {
+      "index": 7,
+      "effect_id": 136,
+      "effect_id_hex": "0x88",
+      "effect_type": 15,
+      "effect_type_hex": "0x000F",
+      "raw_name": "1:Post Gain",
+      "group": 1,
+      "name": "Post Gain",
+      "state": {
+        "enabled": true,
+        "mute": false,
+        "gain_raw": 12953,
+        "gain_db": 8.82
+      }
+    },
+    {
+      "index": 8,
+      "effect_id": 137,
+      "effect_id_hex": "0x89",
+      "effect_type": 4,
+      "effect_type_hex": "0x0004",
+      "raw_name": "2:Left Channel EQ",
+      "group": 2,
+      "name": "Left Channel EQ",
+      "state": {
+        "enabled": true,
+        "pre_gain_db": 0.0,
+        "active_count": 10,
+        "filters": [
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 88,
+            "q": 2.312,
+            "gain_db": 4.27
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 124,
+            "q": 4.002,
+            "gain_db": -2.63
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 161,
+            "q": 2.98,
+            "gain_db": 3.65
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 268,
+            "q": 3.808,
+            "gain_db": -4.62
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 283,
+            "q": 1.841,
+            "gain_db": 4.14
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 713,
+            "q": 5.015,
+            "gain_db": -4.7
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 739,
+            "q": 8.291,
+            "gain_db": 3.74
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 894,
+            "q": 2.693,
+            "gain_db": -1.47
+          },
+          {
+            "enabled": true,
+            "type": "HS",
+            "freq_hz": 13439,
+            "q": 0.695,
+            "gain_db": -5.44
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 17545,
+            "q": 0.951,
+            "gain_db": 4.89
+          }
+        ]
+      }
+    },
+    {
+      "index": 9,
+      "effect_id": 138,
+      "effect_id_hex": "0x8A",
+      "effect_type": 4,
+      "effect_type_hex": "0x0004",
+      "raw_name": "2:Right Channel EQ",
+      "group": 2,
+      "name": "Right Channel EQ",
+      "state": {
+        "enabled": true,
+        "pre_gain_db": 0.0,
+        "active_count": 10,
+        "filters": [
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 88,
+            "q": 1.802,
+            "gain_db": -3.81
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 122,
+            "q": 6.013,
+            "gain_db": 2.62
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 159,
+            "q": 4.771,
+            "gain_db": -3.82
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 212,
+            "q": 9.646,
+            "gain_db": -2.82
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 387,
+            "q": 3.014,
+            "gain_db": -2.12
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 569,
+            "q": 9.081,
+            "gain_db": -1.84
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 681,
+            "q": 1.524,
+            "gain_db": 2.39
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 2736,
+            "q": 11.551,
+            "gain_db": 1.7
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 4861,
+            "q": 3.171,
+            "gain_db": -1.49
+          },
+          {
+            "enabled": true,
+            "type": "PK",
+            "freq_hz": 17448,
+            "q": 2.475,
+            "gain_db": 1.48
+          }
+        ]
+      }
+    },
+    {
+      "index": 10,
+      "effect_id": 139,
+      "effect_id_hex": "0x8B",
+      "effect_type": 4,
+      "effect_type_hex": "0x0004",
+      "raw_name": "2:Mono Channel EQ",
+      "group": 2,
+      "name": "Mono Channel EQ",
+      "state": {
+        "enabled": false,
+        "pre_gain_db": 0.5,
+        "active_count": 1,
+        "filters": [
+          {
+            "enabled": true,
+            "type": "LP",
+            "freq_hz": 110,
+            "q": 0.707,
+            "gain_db": 0.0
+          },
+          {
+            "enabled": false,
+            "type": "PK",
+            "freq_hz": 1000,
+            "q": 0.707,
+            "gain_db": 0.0
+          },
+          {
+            "enabled": false,
+            "type": "PK",
+            "freq_hz": 5000,
+            "q": 0.707,
+            "gain_db": 0.0
+          },
+          {
+            "enabled": false,
+            "type": "PK",
+            "freq_hz": 10000,
+            "q": 0.707,
+            "gain_db": 0.0
+          },
+          {
+            "enabled": false,
+            "type": "PK",
+            "freq_hz": 1000,
+            "q": 0.707,
+            "gain_db": 0.0
+          },
+          {
+            "enabled": false,
+            "type": "PK",
+            "freq_hz": 1000,
+            "q": 0.707,
+            "gain_db": 0.0
+          },
+          {
+            "enabled": false,
+            "type": "PK",
+            "freq_hz": 1000,
+            "q": 0.707,
+            "gain_db": 0.0
+          },
+          {
+            "enabled": false,
+            "type": "PK",
+            "freq_hz": 1000,
+            "q": 0.707,
+            "gain_db": 0.0
+          },
+          {
+            "enabled": false,
+            "type": "PK",
+            "freq_hz": 1000,
+            "q": 0.707,
+            "gain_db": 0.0
+          },
+          {
+            "enabled": false,
+            "type": "PK",
+            "freq_hz": 1000,
+            "q": 0.707,
+            "gain_db": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "index": 11,
+      "effect_id": 140,
+      "effect_id_hex": "0x8C",
+      "effect_type": 24,
+      "effect_type_hex": "0x0018",
+      "raw_name": "2:Mono Channel Delay",
+      "group": 2,
+      "name": "Mono Channel Delay",
+      "state": {
+        "enabled": false,
+        "delay_l_ms": 50,
+        "delay_r_ms": 100,
+        "hq": true
+      }
+    },
+    {
+      "index": 12,
+      "effect_id": 141,
+      "effect_id_hex": "0x8D",
+      "effect_type": 15,
+      "effect_type_hex": "0x000F",
+      "raw_name": "2:Source Pregain - Line In",
+      "group": 2,
+      "name": "Source Pregain - Line In",
+      "state": {
+        "enabled": false,
+        "mute": false,
+        "gain_raw": 4096,
+        "gain_db": 0.0
+      }
+    },
+    {
+      "index": 13,
+      "effect_id": 142,
+      "effect_id_hex": "0x8E",
+      "effect_type": 15,
+      "effect_type_hex": "0x000F",
+      "raw_name": "2:Source Pregain - USB Play",
+      "group": 2,
+      "name": "Source Pregain - USB Play",
+      "state": {
+        "enabled": false,
+        "mute": false,
+        "gain_raw": 4096,
+        "gain_db": 0.0
+      }
+    },
+    {
+      "index": 14,
+      "effect_id": 143,
+      "effect_id_hex": "0x8F",
+      "effect_type": 15,
+      "effect_type_hex": "0x000F",
+      "raw_name": "2:Source Pregain - Bluetooth",
+      "group": 2,
+      "name": "Source Pregain - Bluetooth",
+      "state": {
+        "enabled": false,
+        "mute": false,
+        "gain_raw": 4096,
+        "gain_db": 0.0
+      }
+    },
+    {
+      "index": 15,
+      "effect_id": 144,
+      "effect_id_hex": "0x90",
+      "effect_type": 15,
+      "effect_type_hex": "0x000F",
+      "raw_name": "2:Source Pregain - SPDIF",
+      "group": 2,
+      "name": "Source Pregain - SPDIF",
+      "state": {
+        "enabled": false,
+        "mute": false,
+        "gain_raw": 4096,
+        "gain_db": 0.0
+      }
+    },
+    {
+      "index": 16,
+      "effect_id": 145,
+      "effect_id_hex": "0x91",
+      "effect_type": 15,
+      "effect_type_hex": "0x000F",
+      "raw_name": "2:Source Pregain - I2S",
+      "group": 2,
+      "name": "Source Pregain - I2S",
+      "state": {
+        "enabled": false,
+        "mute": false,
+        "gain_raw": 4096,
+        "gain_db": 0.0
+      }
+    },
+    {
+      "index": 17,
+      "effect_id": 146,
+      "effect_id_hex": "0x92",
+      "effect_type": 101,
+      "effect_type_hex": "0x0065",
+      "raw_name": "3:Output Mode",
+      "group": 3,
+      "name": "Output Mode",
+      "state": {
+        "enabled": false,
+        "params": [
+          {
+            "selector": 1,
+            "name": "Mode",
+            "type": "select",
+            "options": [
+              "Stereo",
+              "Mono L+R",
+              "Mono L",
+              "Mono R"
+            ],
+            "value": 0,
+            "value_label": "Stereo"
+          },
+          {
+            "selector": 2,
+            "name": "LR Swap",
+            "type": "bool",
+            "value": false
+          }
+        ]
+      }
+    },
+    {
+      "index": 18,
+      "effect_id": 147,
+      "effect_id_hex": "0x93",
+      "effect_type": 102,
+      "effect_type_hex": "0x0066",
+      "raw_name": "3:PIN: GPIO1",
+      "group": 3,
+      "name": "PIN: GPIO1",
+      "state": {
+        "enabled": true,
+        "params": [
+          {
+            "selector": 1,
+            "name": "Function",
+            "type": "select",
+            "options": [
+              "NOT USED",
+              "LED USBP",
+              "LED OPT",
+              "-",
+              "-",
+              "CKEY A",
+              "CKEY B",
+              "OUT CTRL",
+              "AMP MUTE"
+            ],
+            "value": 7,
+            "value_label": "OUT CTRL"
+          }
+        ]
+      }
+    },
+    {
+      "index": 19,
+      "effect_id": 148,
+      "effect_id_hex": "0x94",
+      "effect_type": 102,
+      "effect_type_hex": "0x0066",
+      "raw_name": "3:PIN: KEY",
+      "group": 3,
+      "name": "PIN: KEY",
+      "state": {
+        "enabled": true,
+        "params": [
+          {
+            "selector": 1,
+            "name": "Function",
+            "type": "select",
+            "options": [
+              "NOT USED",
+              "LED USBP",
+              "LED OPT",
+              "-",
+              "-",
+              "CKEY A",
+              "CKEY B",
+              "OUT CTRL",
+              "AMP MUTE",
+              "ADCKEY"
+            ],
+            "value": 9,
+            "value_label": "ADCKEY"
+          }
+        ]
+      }
+    },
+    {
+      "index": 20,
+      "effect_id": 149,
+      "effect_id_hex": "0x95",
+      "effect_type": 102,
+      "effect_type_hex": "0x0066",
+      "raw_name": "3:PIN: SPDIF",
+      "group": 3,
+      "name": "PIN: SPDIF",
+      "state": {
+        "enabled": true,
+        "params": [
+          {
+            "selector": 1,
+            "name": "Function",
+            "type": "select",
+            "options": [
+              "NOT USED",
+              "LED USBP",
+              "LED OPT",
+              "-",
+              "-",
+              "CKEY A",
+              "CKEY B",
+              "OUT CTRL",
+              "AMP MUTE",
+              "SPDIF IN",
+              "SPDIF OUT"
+            ],
+            "value": 9,
+            "value_label": "SPDIF IN"
+          }
+        ]
+      }
+    }
+  ]
+}

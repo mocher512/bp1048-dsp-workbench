@@ -166,6 +166,9 @@ class Bp1048FletApp:
         self.eq_draft: dict[str, Any] | None = None
         self.active_tab: int = 0
         self.show_main_sum: bool = True
+        self.show_lr_result_view: bool = False
+        self._dsp_synced: bool = True
+        self._dsp_sync_label: str = "Zgodny z DSP"
         self._show_tone_panel: bool = False
         self._tone_bass_db: float = 0.0
         self._tone_bass_hz: int = 100
@@ -211,7 +214,9 @@ class Bp1048FletApp:
     def _setup_page(self) -> None:
         self.page.title = "ArcDSP — Auto Room Correction & DSP"
         self.page.theme_mode = ft.ThemeMode.DARK
-        icon_p = Path(__file__).resolve().parents[2] / "assets" / "icon.png"
+        import sys as _sys
+        base_dir = Path(getattr(_sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+        icon_p = base_dir / "assets" / "icon.png"
         if icon_p.exists():
             try:
                 self.page.window.icon = str(icon_p)
@@ -426,9 +431,10 @@ class Bp1048FletApp:
         page_w = float(self.page.width or 1320)
         page_h = float(self.page.height or 820)
         if mobile:
-            return max(300.0, page_w - 44.0), 250.0
-        chart_w = max(380.0, page_w - 705.0)
-        chart_h = max(280.0, page_h - 300.0)
+            return max(300.0, page_w - 44.0), 260.0
+        chart_w = max(400.0, page_w - 735.0)
+        overhead = 450.0 if self._show_tone_panel else 275.0
+        chart_h = max(320.0, min(640.0, page_h - overhead))
         return chart_w, chart_h
 
     def _compute_room_chart_size(self) -> tuple[float, float]:
@@ -570,7 +576,7 @@ class Bp1048FletApp:
                 step=0.1,
                 decimals=1,
                 suffix=" dB",
-                width=60,
+                width=72,
                 on_change=lambda v, eff=g, e_id=eid, c=chk: self._schedule_gain_write(eff, e_id, bool(c.value), float(v)),
             )
             chk.on_change = lambda _e, eff=g, e_id=eid, c=chk, s=st: self._schedule_gain_write(eff, e_id, bool(c.value), float(eff["state"]["gain_db"]))
@@ -632,35 +638,28 @@ class Bp1048FletApp:
 
         channel_bar = ft.Row(
             wrap=True,
-            spacing=8,
-            run_spacing=8,
-            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            spacing=6,
+            run_spacing=6,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
-                ft.Row(controls=ch_pills, wrap=True, spacing=6, tight=True),
-                ft.Row(
-                    wrap=True,
-                    spacing=6,
-                    tight=True,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    controls=[
-                        ft.Button(
-                            "Barwa & Sub 2.1" + (" ▲" if self._show_tone_panel else " ▼"),
-                            bgcolor=T.ACCENT_PURPLE if self._show_tone_panel else T.BG_ELEVATED,
-                            color=T.TEXT_PRIMARY,
-                            on_click=lambda _: self._toggle_tone_panel(),
-                        ),
-                        dd_builtin,
-                        chk_add_preset,
-                        *(
-                            [ft.OutlinedButton("Cofnij styl", on_click=lambda _: self._restore_eq_base_backup())]
-                            if has_base_bak
-                            else []
-                        ),
-                        ft.Button("Import APO", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self._open_apo_import_dialog()),
-                        ft.Button("Rozłóż >10 (Main+L+R)", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda _: self._open_smart_split_dialog()),
-                        ft.OutlinedButton("Eksport L+R+Gainy", on_click=lambda _: self._export_combined_apo_dialog()),
-                    ],
+                *ch_pills,
+                ft.Container(width=8),
+                ft.Button(
+                    "Barwa & Sub 2.1" + (" ▲" if self._show_tone_panel else " ▼"),
+                    bgcolor=T.ACCENT_PURPLE if self._show_tone_panel else T.BG_ELEVATED,
+                    color=T.TEXT_PRIMARY,
+                    on_click=lambda _: self._toggle_tone_panel(),
                 ),
+                dd_builtin,
+                chk_add_preset,
+                *(
+                    [ft.OutlinedButton("Cofnij styl", on_click=lambda _: self._restore_eq_base_backup())]
+                    if has_base_bak
+                    else []
+                ),
+                ft.Button("Import APO", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self._open_apo_import_dialog()),
+                ft.Button("Rozłóż >10 (Main+L+R)", bgcolor=T.ACCENT_GREEN, color="#09120B", on_click=lambda _: self._open_smart_split_dialog()),
+                ft.OutlinedButton("Eksport L+R+Gainy", on_click=lambda _: self._export_combined_apo_dialog()),
             ],
         )
 
@@ -705,6 +704,30 @@ class Bp1048FletApp:
             value=self.show_main_sum,
             on_change=lambda e: self._toggle_show_sum(bool(e.control.value)),
         )
+        btn_lr_view = ft.Container(
+            padding=ft.Padding.symmetric(horizontal=10, vertical=5),
+            border_radius=T.RADIUS_PILL,
+            bgcolor=T.ACCENT_BLUE if self.show_lr_result_view else T.BG_ELEVATED,
+            border=ft.Border.all(1, T.ACCENT_BLUE if self.show_lr_result_view else T.BORDER_SUBTLE),
+            ink=True,
+            on_click=lambda _: self._toggle_lr_result_view(),
+            content=ft.Text(
+                "Wynikowy L + R",
+                size=12,
+                weight=ft.FontWeight.W_600,
+                color=T.TEXT_PRIMARY if self.show_lr_result_view else T.TEXT_SECONDARY,
+            ),
+        )
+        self.chk_dsp_synced = ft.Checkbox(
+            label=self._dsp_sync_label,
+            label_style=ft.TextStyle(
+                size=11,
+                weight=ft.FontWeight.W_600,
+                color=T.ACCENT_GREEN if self._dsp_synced else T.ACCENT_AMBER,
+            ),
+            value=self._dsp_synced,
+            disabled=True,
+        )
 
         chart_card = T.card(
             padding=10,
@@ -714,16 +737,18 @@ class Bp1048FletApp:
                 tight=True,
                 controls=[
                     ft.Row(
-                        wrap=mobile,
+                        wrap=True,
                         spacing=8,
+                        run_spacing=6,
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
                             ft.Row(
                                 spacing=6,
                                 tight=True,
+                                wrap=True,
                                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                                controls=[chk_eq_en, ft.Text("PreGain:", size=12, color=T.TEXT_SECONDARY), pm_pregain, chk_sum],
+                                controls=[chk_eq_en, ft.Text("PreGain:", size=12, color=T.TEXT_SECONDARY), pm_pregain, chk_sum, btn_lr_view, self.chk_dsp_synced],
                             ),
                             ft.Row(
                                 spacing=6,
@@ -806,7 +831,7 @@ class Bp1048FletApp:
                     max_val=24000,
                     step=1,
                     suffix=" Hz",
-                    width=60,
+                    width=74,
                     on_change=lambda v, r=idx: self._on_filter_edit(r, "freq_hz", int(v)),
                 )
                 q_dsp_init = float(flt["q"])
@@ -846,7 +871,7 @@ class Bp1048FletApp:
                     step=0.01,
                     decimals=2,
                     suffix=" dB",
-                    width=62,
+                    width=74,
                     disabled=no_gain,
                     on_change=lambda v, r=idx: self._on_filter_edit(r, "gain_db", float(v)),
                 )
@@ -895,12 +920,12 @@ class Bp1048FletApp:
             ),
         )
         if not mobile:
-            filters_card.width = 648
+            filters_card.width = 678
 
         main_area = (
-            ft.Column(controls=[chart_card, filters_card], spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
+            ft.Column(controls=[chart_card, filters_card], spacing=10)
             if mobile
-            else ft.Row(controls=[chart_card, filters_card], spacing=10, vertical_alignment=ft.CrossAxisAlignment.START, expand=True)
+            else ft.Row(controls=[chart_card, filters_card], spacing=10, vertical_alignment=ft.CrossAxisAlignment.START)
         )
 
         tone_panel = self._build_tone_and_xover_panel() if self._show_tone_panel else None
@@ -909,7 +934,7 @@ class Bp1048FletApp:
             controls=[gains_bar, channel_bar, *([tone_panel] if tone_panel else []), main_area],
             spacing=8,
             expand=True,
-            scroll=ft.ScrollMode.AUTO if mobile else None,
+            scroll=ft.ScrollMode.AUTO,
         )
 
     def _toggle_tone_panel(self) -> None:
@@ -1008,7 +1033,8 @@ class Bp1048FletApp:
                         controls=[
                             ft.Row(spacing=4, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[lbl_bass, sl_bass, ft.Text("do:", size=11, color=T.TEXT_SECONDARY), pm_bass_hz]),
                             ft.Row(spacing=4, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[lbl_treb, sl_treb, ft.Text("od:", size=11, color=T.TEXT_SECONDARY), pm_treb_hz]),
-                            ft.Button("Nałóż barwę", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.run_task(self._async_apply_tone_shelves)),
+                            ft.OutlinedButton("Harman (+3 / -1.5)", on_click=lambda _: self._load_harman_into_tone_panel()),
+                            ft.Button("Nałóż barwę (RAM)", bgcolor=T.ACCENT_BLUE, color=T.TEXT_PRIMARY, on_click=lambda _: self.page.run_task(self._async_apply_tone_shelves)),
                             ft.OutlinedButton("Zeruj barwę", on_click=lambda _: self._reset_tone_shelves()),
                         ],
                     ),
@@ -1036,6 +1062,15 @@ class Bp1048FletApp:
             ),
         )
 
+    def _load_harman_into_tone_panel(self) -> None:
+        self._tone_bass_db = 3.0
+        self._tone_bass_hz = 105
+        self._tone_treble_db = -1.5
+        self._tone_treble_hz = 6000
+        self._show_tone_panel = True
+        self._render_active_tab()
+        self.page.update()
+
     async def _async_apply_tone_shelves(self) -> None:
         if self.selected_eq_id is None or not self.eq_draft:
             return
@@ -1059,8 +1094,12 @@ class Bp1048FletApp:
             while len(padded) < 10:
                 padded.append({"enabled": False, "type": "PK", "freq_hz": 1000, "q": 0.707, "gain_db": 0.0})
             self.eq_draft = {"enabled": True, "pre_gain_db": base_pre, "filters": padded, "_eid": eid}
+            if self.device.connected:
+                await self._async_apply_eq()
+                self._toast(f"✓ OK — Nałożono barwę (Bas {self._tone_bass_db:+.1f} dB @ {self._tone_bass_hz} Hz, Wys {self._tone_treble_db:+.1f} dB @ {self._tone_treble_hz} Hz) do RAM!")
+                return
             self._render_active_tab()
-            self._toast(f"Nałożono barwę (Bas {self._tone_bass_db:+.1f} dB @ {self._tone_bass_hz} Hz, Wys {self._tone_treble_db:+.1f} dB @ {self._tone_treble_hz} Hz). Kliknij Zastosuj EQ!")
+            self._toast(f"Nałożono barwę (Bas {self._tone_bass_db:+.1f} dB @ {self._tone_bass_hz} Hz, Wys {self._tone_treble_db:+.1f} dB @ {self._tone_treble_hz} Hz).")
             self.page.update()
             return
 
@@ -1076,8 +1115,12 @@ class Bp1048FletApp:
         merged = await asyncio.to_thread(_fit)
         merged["_eid"] = eid
         self.eq_draft = merged
+        if self.device.connected:
+            await self._async_apply_eq()
+            self._toast("✓ OK — Nałożono barwę na obecne EQ i wysłano do RAM Arylica!")
+            return
         self._render_active_tab()
-        self._toast("Nałożono barwę na obecne EQ! Kliknij 'Zastosuj EQ (RAM)', aby wysłać do wzmacniacza.")
+        self._toast("Nałożono barwę na obecne EQ!")
         self.page.update()
 
     def _reset_tone_shelves(self) -> None:
@@ -1183,25 +1226,49 @@ class Bp1048FletApp:
         self.eq_draft[key] = val
         self._update_chart_data()
 
+    def _set_dsp_sync_state(self, synced: bool, label: str) -> None:
+        self._dsp_synced = synced
+        self._dsp_sync_label = label
+        if hasattr(self, "chk_dsp_synced"):
+            self.chk_dsp_synced.value = synced
+            self.chk_dsp_synced.label = label
+            self.chk_dsp_synced.label_style = ft.TextStyle(
+                size=11,
+                weight=ft.FontWeight.W_600,
+                color=T.ACCENT_GREEN if synced else T.ACCENT_AMBER,
+            )
+            try:
+                self.chk_dsp_synced.update()
+            except Exception:
+                pass
+
     def _toggle_show_sum(self, val: bool) -> None:
         self.show_main_sum = val
         self._update_chart_data()
+
+    def _toggle_lr_result_view(self) -> None:
+        self.show_lr_result_view = not self.show_lr_result_view
+        self._render_active_tab()
+        self.page.update()
 
     def _on_filter_edit(self, row: int, key: str, val: Any) -> None:
         if not self.eq_draft:
             return
         self.eq_draft["filters"][row][key] = val
+        self._set_dsp_sync_state(False, "Edycja (kliknij Zastosuj)")
         self._update_chart_data()
 
     def _on_filter_type_edit(self, row: int, ftype: str) -> None:
         if not self.eq_draft:
             return
         self.eq_draft["filters"][row]["type"] = ftype
+        self._set_dsp_sync_state(False, "Edycja (kliknij Zastosuj)")
         self._render_active_tab()
         self.page.update()
 
     def _on_chart_filter_drag(self, idx: int, new_freq: int, new_gain: float) -> None:
         setters = self._filter_setters.get(idx)
+        self._set_dsp_sync_state(False, "Edycja (kliknij Zastosuj)")
         if setters:
             set_f, set_g = setters
             set_f(new_freq)
@@ -1215,22 +1282,45 @@ class Bp1048FletApp:
         if not hasattr(self, "peq_chart") or not self.eq_draft:
             return
         overlays: list[tuple[str, str, bool, list[dict[str, Any]]]] = []
-        if self.show_main_sum and self.full_state:
+        if self.full_state:
             eqs = self._effects_by_type(proto.TYPE_EQ)
             current = self._find_effect(self.selected_eq_id)
             main_eff = next((e for e in eqs if "main" in e["name"].lower()), None)
-            if current and main_eff:
+            l_eff = next((e for e in eqs if "left" in e["name"].lower()), None)
+            r_eff = next((e for e in eqs if "right" in e["name"].lower()), None)
+            mono_eff = next((e for e in eqs if "mono" in e["name"].lower()), None)
+
+            def _eff_state(eff: dict[str, Any] | None) -> dict[str, Any] | None:
+                if not eff:
+                    return None
+                return self.eq_draft if eff["effect_id"] == self.selected_eq_id else eff["state"]
+
+            m_st = _eff_state(main_eff)
+            l_st = _eff_state(l_eff)
+            r_st = _eff_state(r_eff)
+            mo_st = _eff_state(mono_eff)
+
+            if self.show_lr_result_view:
+                # Dedicated clean result view: Total Left (Blue) + Total Right (Red) + Total Mono if active (Amber)
+                if l_st:
+                    overlays.append(("Wynikowy LEWY (Main + L)", T.ACCENT_BLUE, False, [s for s in (m_st, l_st) if s]))
+                if r_st:
+                    overlays.append(("Wynikowy PRAWY (Main + R)", T.ACCENT_RED, False, [s for s in (m_st, r_st) if s]))
+                if mo_st and mo_st.get("enabled"):
+                    overlays.append(("Wynikowy MONO (Main + Sub)", T.ACCENT_AMBER, False, [s for s in (m_st, mo_st) if s]))
+                self.peq_chart.set_data(self.eq_draft, overlays=overlays, summary_only=True)
+                return
+
+            if self.show_main_sum and current and main_eff:
                 if "main" in current["name"].lower():
-                    l_eff = next((e for e in eqs if "left" in e["name"].lower()), None)
-                    r_eff = next((e for e in eqs if "right" in e["name"].lower()), None)
-                    if l_eff:
-                        overlays.append(("Main + Left", T.ACCENT_GREEN, True, [self.eq_draft, l_eff["state"]]))
-                    if r_eff:
-                        overlays.append(("Main + Right", T.ACCENT_RED, True, [self.eq_draft, r_eff["state"]]))
+                    if l_st:
+                        overlays.append(("Main + Left", T.ACCENT_GREEN, False, [m_st, l_st]))
+                    if r_st:
+                        overlays.append(("Main + Right", T.ACCENT_RED, False, [m_st, r_st]))
                 else:
-                    overlays.append(("Main EQ", "#64748B", True, [main_eff["state"]]))
-                    overlays.append((f"Suma: Main + {current['name']}", T.ACCENT_AMBER, True, [main_eff["state"], self.eq_draft]))
-        self.peq_chart.set_data(self.eq_draft, overlays=overlays)
+                    overlays.append(("Main EQ", "#94A3B8", False, [m_st]))
+                    overlays.append((f"Suma: Main + {current['name']}", T.ACCENT_AMBER, False, [m_st, self.eq_draft]))
+        self.peq_chart.set_data(self.eq_draft, overlays=overlays, summary_only=False)
 
     def _schedule_gain_write(self, eff: dict[str, Any], eid: int, enabled: bool, gain_db: float) -> None:
         eff["state"]["enabled"] = enabled
@@ -1260,8 +1350,9 @@ class Bp1048FletApp:
                 eff["state"] = updated
             self.eq_draft = copy.deepcopy(updated)
             self.eq_draft["_eid"] = self.selected_eq_id
+            self._set_dsp_sync_state(True, "Zgodny z DSP")
             self._render_active_tab()
-            self._toast(f"Zastosowano {eff['name'] if eff else 'EQ'} w DSP (RAM).")
+            self._toast(f"✓ OK — Zastosowano {eff['name'] if eff else 'EQ'} w DSP (RAM).")
             self.page.update()
         except Exception as exc:
             self._toast(f"Błąd zapisu EQ: {exc}", T.ACCENT_RED)
@@ -1297,6 +1388,14 @@ class Bp1048FletApp:
         preset_eq = preset_mgr.BUILTIN_EQ_PRESETS.get(pname)
         if not preset_eq:
             return
+
+        # If Harman In-Room is chosen, populate and open the Barwa panel so user can tweak Gain & Hz live!
+        if "harman" in pname.lower():
+            self._tone_bass_db = 3.0
+            self._tone_bass_hz = 105
+            self._tone_treble_db = -1.5
+            self._tone_treble_hz = 6000
+            self._show_tone_panel = True
 
         if not self._eq_preset_additive or not self.eq_draft:
             self.eq_draft = copy.deepcopy(preset_eq)
@@ -2818,11 +2917,28 @@ class Bp1048FletApp:
         try:
             data = preset_mgr.load_user_preset(path)
             pname = data.get("preset_name", Path(path).stem)
-            self._toast(f"Ładowanie presetu '{pname}' do Arylica...", T.ACCENT_AMBER)
-            count = await asyncio.to_thread(self.device.apply_effects_snapshot, data.get("effects", []))
-            await self._async_load_state()
-            self._toast(f"✓ OK — Załadowano preset '{pname}' do Arylica ({count} bloków)!", T.ACCENT_GREEN)
+            snap_effects = data.get("effects", [])
+
+            # 1. INSTANT chart & table preview update (before USB write finishes!)
+            if self.full_state and snap_effects:
+                by_id = {e["effect_id"]: e for e in snap_effects if "effect_id" in e}
+                by_name = {e["name"].lower(): e for e in snap_effects if "name" in e}
+                for cur in self.full_state["effects"]:
+                    src = by_id.get(cur["effect_id"]) or by_name.get(cur["name"].lower())
+                    if src and "state" in src:
+                        cur["state"] = copy.deepcopy(src["state"])
+                self.eq_draft = None
+                self._dsp_synced = False
+                self._dsp_sync_label = "Wysyłanie do Arylica..."
+                self._render_active_tab()
+                self.page.update()
+
+            # 2. Send preset to Arylic RAM in background, then flip sync checkbox to OK!
+            count = await asyncio.to_thread(self.device.apply_effects_snapshot, snap_effects)
+            self._set_dsp_sync_state(True, "Zgodny z DSP (OK)")
+            self._toast(f"✓ OK — Preset '{pname}' wgrany do RAM Arylica ({count} bloków)!", T.ACCENT_GREEN)
         except Exception as exc:
+            self._set_dsp_sync_state(False, "Błąd synchronizacji!")
             self._toast(f"Błąd presetu: {exc}", T.ACCENT_RED)
 
     def _open_save_preset_dialog(self) -> None:

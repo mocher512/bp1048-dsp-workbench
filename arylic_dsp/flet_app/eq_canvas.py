@@ -100,6 +100,7 @@ class PeqCanvasChart:
         self._pad_l, self._pad_r, self._pad_t, self._pad_b = 42.0, 18.0, 24.0, 32.0
         self._state: dict[str, Any] | None = None
         self._overlays: list[tuple[str, str, bool, list[dict[str, Any]]]] = []
+        self._summary_only: bool = False
         self._drag_idx: int | None = None
         self._on_filter_drag = on_filter_drag
         self._on_filter_drag_end = on_filter_drag_end
@@ -208,9 +209,11 @@ class PeqCanvasChart:
         self,
         state: dict[str, Any] | None,
         overlays: list[tuple[str, str, bool, list[dict[str, Any]]]] | None = None,
+        summary_only: bool = False,
     ) -> None:
         self._state = state
         self._overlays = overlays or []
+        self._summary_only = bool(summary_only)
         self.redraw()
 
     def redraw(self) -> None:
@@ -274,32 +277,33 @@ class PeqCanvasChart:
             shapes.append(cv.Text(legend_x, 4, "━ " + label, style=ft.TextStyle(color=color_hex, size=11, weight=ft.FontWeight.W_600)))
             legend_x += len(label) * 6.8 + 26
 
-        # Primary channel curve
-        enabled = bool(self._state.get("enabled", False))
-        pre = float(self._state.get("pre_gain_db", 0.0))
-        curve_color = T.ACCENT_BLUE if enabled else T.TEXT_MUTED
-        pts_main = [(self._x_of(f), self._y_of(eval_eq_state_at(self._state, f))) for f in freqs]
-        elems = [cv.Path.MoveTo(pts_main[0][0], pts_main[0][1])] + [cv.Path.LineTo(x, y) for x, y in pts_main[1:]]
-        shapes.append(
-            cv.Path(
-                elements=elems,
-                paint=ft.Paint(color=curve_color, stroke_width=2.6, style=ft.PaintingStyle.STROKE),
+        # Primary channel curve + draggable handles (hidden in clean L+R Result Summary view)
+        if not self._summary_only:
+            enabled = bool(self._state.get("enabled", False))
+            pre = float(self._state.get("pre_gain_db", 0.0))
+            curve_color = T.ACCENT_BLUE if enabled else T.TEXT_MUTED
+            pts_main = [(self._x_of(f), self._y_of(eval_eq_state_at(self._state, f))) for f in freqs]
+            elems = [cv.Path.MoveTo(pts_main[0][0], pts_main[0][1])] + [cv.Path.LineTo(x, y) for x, y in pts_main[1:]]
+            shapes.append(
+                cv.Path(
+                    elements=elems,
+                    paint=ft.Paint(color=curve_color, stroke_width=2.6, style=ft.PaintingStyle.STROKE),
+                )
             )
-        )
-        shapes.append(
-            cv.Text(legend_x, 4, "━ Bieżący kanał (przeciągnij punkty)", style=ft.TextStyle(color=curve_color, size=11, weight=ft.FontWeight.W_600))
-        )
+            shapes.append(
+                cv.Text(legend_x, 4, "━ Bieżący kanał (przeciągnij punkty)", style=ft.TextStyle(color=curve_color, size=11, weight=ft.FontWeight.W_600))
+            )
 
-        # Draggable filter handles
-        for idx, flt in enumerate(self._state.get("filters", [])):
-            if not flt.get("enabled"):
-                continue
-            cx = self._x_of(float(flt.get("freq_hz", 1000)))
-            cy = self._y_of(float(flt.get("gain_db", 0.0)) + pre)
-            is_active = idx == self._drag_idx
-            r = 7.0 if is_active else 5.0
-            shapes.append(cv.Circle(cx, cy, r + 2, paint=ft.Paint(color="#330A84FF", style=ft.PaintingStyle.FILL)))
-            shapes.append(cv.Circle(cx, cy, r, paint=ft.Paint(color=T.ACCENT_GREEN if not is_active else T.ACCENT_AMBER, style=ft.PaintingStyle.FILL)))
+            # Draggable filter handles
+            for idx, flt in enumerate(self._state.get("filters", [])):
+                if not flt.get("enabled"):
+                    continue
+                cx = self._x_of(float(flt.get("freq_hz", 1000)))
+                cy = self._y_of(float(flt.get("gain_db", 0.0)) + pre)
+                is_active = idx == self._drag_idx
+                r = 7.0 if is_active else 5.0
+                shapes.append(cv.Circle(cx, cy, r + 2, paint=ft.Paint(color="#330A84FF", style=ft.PaintingStyle.FILL)))
+                shapes.append(cv.Circle(cx, cy, r, paint=ft.Paint(color=T.ACCENT_GREEN if not is_active else T.ACCENT_AMBER, style=ft.PaintingStyle.FILL)))
 
         self.canvas.shapes = shapes
         try:

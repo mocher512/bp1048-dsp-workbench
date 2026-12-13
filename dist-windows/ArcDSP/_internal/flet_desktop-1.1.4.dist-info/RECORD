@@ -1,0 +1,14 @@
+flet_desktop-1.1.4.dist-info/INSTALLER,sha256=zuuue4knoyJ-UwPPXg8fezS7VCrXJQrAP7zeNuwvFQg,4
+flet_desktop-1.1.4.dist-info/METADATA,sha256=kX2b8fjonZiVf9e5g4ZoD4WnmEkP-69AZfBDnXicwWs,1094
+flet_desktop-1.1.4.dist-info/RECORD,,
+flet_desktop-1.1.4.dist-info/REQUESTED,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+flet_desktop-1.1.4.dist-info/WHEEL,sha256=mOdXR9C3wMVov7cSY8PY-XCzo3SmmWCHvGQr5csJoao,91
+flet_desktop-1.1.4.dist-info/top_level.txt,sha256=ugIkH3TGoxP2-XUffs2tqRF1Qi9icFhrR1d1SSzgktc,13
+flet_desktop/__init__.py,sha256=tna932ztZ-eZogUZ1hISYuW4b_M9x99ga80ukaj3iOk,41684
+flet_desktop/__pycache__/__init__.cpython-311.pyc,,
+flet_desktop/__pycache__/extensions.cpython-311.pyc,,
+flet_desktop/__pycache__/version.cpython-311.pyc,,
+flet_desktop/__pycache__/win_taskbar.cpython-311.pyc,,
+flet_desktop/extensions.py,sha256=lYw9EUdVhrpQlmJiqHoRnzeLxQ6lHCM8THpEasNzJ_s,6300
+flet_desktop/version.py,sha256=ZiW7zaHaVZQfqE_dfI5by2HCx6CuysirdstwGeuUn7g,18
+flet_desktop/win_taskbar.py,sha256=spz3etm48ExTJE6v9f3VPcy1ArnLrgNumHM2BeI1G0M,10601

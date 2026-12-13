@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
 from .protocol import EqFilter, EqState
 
-PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
+if getattr(sys, "frozen", False):
+    PRESETS_DIR = Path(sys.executable).resolve().parent / "presets"
+else:
+    PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
 
 
 def _make_eq(pre_gain: float, bands: list[tuple[str, int, float, float]]) -> dict[str, Any]:
